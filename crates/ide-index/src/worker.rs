@@ -29,6 +29,8 @@ static INDEX_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
 
 /// Files larger than this are listed but not parsed for symbols.
 pub const MAX_SYMBOL_FILE: u64 = 2 * 1024 * 1024;
+/// Leading bytes checked for NUL to tell a binary file from text.
+const BINARY_SNIFF: usize = 8192;
 const CHUNK: usize = 512;
 /// Insert/persist batch of the initial scan's streaming pass.
 const SCAN_BATCH: usize = 2048;
@@ -180,7 +182,9 @@ impl Shared {
             let snapshot_started = Instant::now();
             let fast = self.try_fast_start();
             let snapshot_elapsed = snapshot_started.elapsed();
-            if !fast {
+            if fast.is_err() && self.is_cancelled() {
+                // Closing: the stat loops stopped early, and a fallback walk would only stall the close.
+            } else if let Err(reason) = fast {
                 let snapshot_guard = SystemTime::now();
                 let walk_started = Instant::now();
                 let found = self.walk_roots(None);
@@ -192,6 +196,7 @@ impl Shared {
                 if !self.is_cancelled() {
                     tracing::info!(
                         mode = "fallback",
+                        reason,
                         snapshot_attempt_ms = snapshot_elapsed.as_millis() as u64,
                         walk_ms = walk_elapsed.as_millis() as u64,
                         hydration_ms = hydration_elapsed.as_millis() as u64,
@@ -259,26 +264,38 @@ impl Shared {
 
     /// Warm start: validate the snapshot's flat directory/file manifest and hydrate
     /// without walking the tree. A changed scope, symlink, directory mtime, file
-    /// mtime or file size falls back to the full walk.
-    fn try_fast_start(&self) -> bool {
+    /// mtime or file size falls back to the full walk; the error says which, for
+    /// the start-up log.
+    fn try_fast_start(&self) -> Result<(), &'static str> {
         let started = Instant::now();
-        let Some(store) = &self.store else { return false };
+        let Some(store) = &self.store else { return Err("no cache") };
         let load_started = Instant::now();
-        let Some(snapshot) = store.load_snapshot() else { return false };
+        let Some(snapshot) = store.load_snapshot() else { return Err("no snapshot for this build") };
         let loaded = load_started.elapsed();
         let filter = self.filter();
         if filter.has_extra_roots() || snapshot.filter() != filter.stamp() {
-            return false;
+            return Err("index scope changed");
         }
         let root = filter.root();
         let validation_started = Instant::now();
-        for i in 0..snapshot.dirs_len() {
-            let rel = snapshot.dir(i);
-            let path = if rel.is_empty() { root.to_owned() } else { root.join(rel) };
-            let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
-            if !meta.is_dir() || mtime_of(&meta) != snapshot.dir_mtime(i) {
-                return false;
-            }
+        // In parallel: on a network share each stat is a round trip.
+        let cancelled = &self.cancelled;
+        let dirs_valid = INDEX_POOL.install(|| {
+            (0..snapshot.dirs_len()).into_par_iter().all(|i| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let rel = snapshot.dir(i);
+                let path = if rel.is_empty() { root.to_owned() } else { root.join(rel) };
+                std::fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| meta.is_dir() && mtime_of(&meta) == snapshot.dir_mtime(i))
+            })
+        });
+        if self.is_cancelled() {
+            return Err("cancelled");
+        }
+        if !dirs_valid {
+            return Err("directory changed");
         }
         let external = crate::store::external_ignore_candidates(root);
         let saved_external: Vec<&str> = (0..snapshot.ignore_len())
@@ -288,45 +305,73 @@ impl Shared {
         if external.len() != saved_external.len()
             || external.iter().zip(&saved_external).any(|(path, saved)| path.to_string_lossy() != **saved)
         {
-            return false;
+            return Err("ignore files changed");
         }
         for i in 0..snapshot.ignore_len() {
             let path = Path::new(snapshot.ignore_path(i));
             let meta = std::fs::metadata(path).ok();
             let present = meta.is_some();
             if present != snapshot.ignore_present(i) {
-                return false;
+                return Err("ignore files changed");
             }
             if let Some(meta) = meta
                 && (mtime_of(&meta) != snapshot.ignore_mtime(i) || meta.len() != snapshot.ignore_size(i))
             {
-                return false;
+                return Err("ignore files changed");
             }
         }
         let validation_elapsed = validation_started.elapsed();
         let build_started = Instant::now();
-        let entries: Vec<Option<(FileEntry, Vec<StoredSymbol>)>> = INDEX_POOL.install(|| {
-            (0..snapshot.len())
-                .into_par_iter()
-                .map(|i| {
-                    let path = root.join(snapshot.rel(i));
-                    let meta = std::fs::symlink_metadata(&path).ok()?;
-                    if !meta.is_file() || mtime_of(&meta) != snapshot.mtime(i) || meta.len() != snapshot.size(i) {
+        // Files are checked against their folder's listing, one per folder: on Windows the
+        // listing carries each entry's metadata, so a share costs a round trip per folder
+        // instead of one per file. Elsewhere `DirEntry::metadata` is the same `lstat`.
+        let mut by_dir: HashMap<&str, Vec<usize>> = HashMap::new();
+        for i in 0..snapshot.len() {
+            let rel = snapshot.rel(i);
+            if !safe_rel(rel) {
+                return Err("file changed");
+            }
+            let dir = rel.rfind('/').map_or("", |at| &rel[..at]);
+            by_dir.entry(dir).or_default().push(i);
+        }
+        let by_dir: Vec<(&str, Vec<usize>)> = by_dir.into_iter().collect();
+        let entries: Option<Vec<Vec<Indexed>>> = INDEX_POOL.install(|| {
+            by_dir
+                .par_iter()
+                .map(|(dir, files)| {
+                    if cancelled.load(Ordering::Relaxed) {
                         return None;
                     }
-                    Some(snapshot.entry(i, root))
+                    let path = if dir.is_empty() { root.to_owned() } else { root.join(dir) };
+                    let listed: HashMap<std::ffi::OsString, std::fs::Metadata> = std::fs::read_dir(&path)
+                        .ok()?
+                        .filter_map(|e| {
+                            let e = e.ok()?;
+                            Some((e.file_name(), e.metadata().ok()?))
+                        })
+                        .collect();
+                    files
+                        .iter()
+                        .map(|&i| {
+                            let rel = snapshot.rel(i);
+                            let name = rel.rfind('/').map_or(rel, |at| &rel[at + 1..]);
+                            let meta = listed.get(std::ffi::OsStr::new(name))?;
+                            if !meta.is_file() || mtime_of(meta) != snapshot.mtime(i) || meta.len() != snapshot.size(i)
+                            {
+                                return None;
+                            }
+                            Some(snapshot.entry(i, root))
+                        })
+                        .collect::<Option<Vec<_>>>()
                 })
                 .collect()
         });
         let built = build_started.elapsed();
-        if entries.iter().any(Option::is_none) {
-            return false;
+        if self.is_cancelled() {
+            return Err("cancelled");
         }
-        let validated = entries;
-        let mut entries = Vec::with_capacity(validated.len());
-        for entry in validated {
-            entries.push(entry.expect("validated above"));
-        }
+        let Some(entries) = entries else { return Err("file changed") };
+        let entries: Vec<(FileEntry, Vec<StoredSymbol>)> = entries.into_iter().flatten().collect();
         let dirs: Vec<(Box<str>, PathBuf, u32)> = (0..snapshot.dirs_len())
             .filter_map(|i| {
                 let rel = snapshot.dir(i);
@@ -372,7 +417,7 @@ impl Shared {
             }
         }
         r.truncate(MAX_RECENT);
-        true
+        Ok(())
     }
 
     fn load_recent(&self, store: &Store, root: &Path) {
@@ -902,22 +947,32 @@ impl Shared {
         if f.size > MAX_SYMBOL_FILE {
             return Extracted::New(rec, Extraction::Oversized);
         }
+        // Sniff the head first: a binary file is classified from its first
+        // `BINARY_SNIFF` bytes alone, so it is never read whole or hashed.
         let mut bytes = Vec::with_capacity(f.size as usize);
-        match std::fs::File::open(&f.path).and_then(|mut file| file.read_to_end(&mut bytes)) {
-            Ok(_) => {}
+        let read = std::fs::File::open(&f.path).and_then(|mut file| {
+            (&mut file).take(BINARY_SNIFF as u64).read_to_end(&mut bytes)?;
+            if bytes.contains(&0) {
+                return Ok(true);
+            }
+            file.read_to_end(&mut bytes).map(|_| false)
+        });
+        let binary = match read {
+            Ok(binary) => binary,
             Err(e) => {
                 tracing::debug!("index: cannot read {}: {e}", f.path.display());
                 return Extracted::New(rec, Extraction::ReadFailed);
             }
+        };
+        if binary {
+            self.parsed.fetch_add(1, Ordering::Relaxed);
+            return Extracted::New(rec, Extraction::Binary);
         }
         rec.hash = *blake3::hash(&bytes).as_bytes();
         if prev_hash == Some(rec.hash) {
             return Extracted::Unchanged;
         }
         self.parsed.fetch_add(1, Ordering::Relaxed);
-        if bytes[..bytes.len().min(8192)].contains(&0) {
-            return Extracted::New(rec, Extraction::Binary);
-        }
         let text = String::from_utf8_lossy(&bytes);
         let lang = self.languages.detect(&f.path, Some(first_line(&text)));
         if self.syntax.has_symbols(&lang) {
@@ -1093,6 +1148,9 @@ impl Shared {
 }
 
 type ContentHash = [u8; 32];
+
+/// A file validated on a warm start, with its stored symbols.
+type Indexed = (FileEntry, Vec<StoredSymbol>);
 
 /// `Some(prev_hash)` when `f` is missing or stale in `d` (`None` inner hash when
 /// the file must be parsed fresh); `None` when `d` is already current for `f`.
@@ -1425,6 +1483,32 @@ mod metric_tests {
     }
 
     #[test]
+    fn warm_start_checks_files_against_their_folder_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(root.join("src/deep/b.rs"), "pub fn b() {}\n").unwrap();
+        let cache = dir.path().join("cache");
+        let open = || {
+            let mut index = shared(&root);
+            index.store = Some(Store::open(&cache, &root, "metrics-test").unwrap());
+            index
+        };
+        open().scan(None, &[], None, SystemTime::now()).unwrap();
+        let index = open();
+        assert_eq!(index.try_fast_start(), Ok(()));
+        assert_eq!(index.data.read().file_count, 3);
+        // Same folder mtime, a different size: only the listing's metadata can tell.
+        let dir_mtime = std::fs::metadata(root.join("src/deep")).unwrap().modified().unwrap();
+        std::fs::write(root.join("src/deep/b.rs"), "pub fn b() { /* longer */ }\n").unwrap();
+        std::fs::File::open(root.join("src/deep")).and_then(|f| f.set_modified(dir_mtime)).ok();
+        assert_eq!(open().try_fast_start(), Err("file changed"));
+    }
+
+    #[test]
     fn reopened_cache_counts_metadata_reuse() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
@@ -1462,7 +1546,7 @@ mod metric_tests {
         }
         let mut index = shared(&root);
         index.store = Some(Store::open(&cache, &root, "metrics-test").unwrap());
-        assert!(index.try_fast_start());
+        assert_eq!(index.try_fast_start(), Ok(()));
         assert_eq!(index.parsed.load(Ordering::Relaxed), 0);
         assert_eq!(index.data.read().file_count, 1);
         assert_eq!(index.data.read().symbol_count, 1);
@@ -1519,7 +1603,8 @@ mod metric_tests {
             index.run(true);
         });
         assert_eq!(index.parsed.load(Ordering::Relaxed), 0);
-        assert_eq!(index.data.read().file_count, 1);
+        // The project is closing: its validation stops instead of statting the rest of a tree.
+        assert_eq!(index.data.read().file_count, 0);
         assert_eq!(count.load(Ordering::Relaxed), 0);
     }
 

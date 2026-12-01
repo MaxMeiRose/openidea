@@ -9,7 +9,7 @@
 import { useEffect, useRef, useState } from "react";
 import clsx from "clsx";
 import { createPortal } from "react-dom";
-import { computePosition, flip, offset, shift, type Placement } from "@floating-ui/react-dom";
+import { computePosition, flip, offset, shift } from "@floating-ui/react-dom";
 import styles from "./Tooltip.module.css";
 import { tx } from "@/platform/i18n";
 
@@ -30,31 +30,41 @@ const TRUNCATED_DEPTH = 4;
 
 /** The element whose text is cut off with an ellipsis around `node`, up to `stop`, if any. */
 function truncatedText(node: Element | null, stop: Element | null): HTMLElement | null {
+  if (stop?.hasAttribute("data-no-tooltip")) return null;
+  let found: HTMLElement | null = null;
   for (let el = node, depth = 0; el instanceof HTMLElement && depth < TRUNCATED_DEPTH; el = el.parentElement, depth++) {
     // A native tooltip shows instead, or the element opts out of auto-ellipsis tooltips.
     if (el.hasAttribute("title") || el.hasAttribute("data-no-tooltip")) return null;
-    if (isTruncated(el)) return el;
+    if (!found && isTruncated(el)) found = el;
     if (el === stop) break;
   }
-  return null;
+  return found;
 }
 
 const isTruncated = (el: HTMLElement) =>
   el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === "ellipsis" && !!el.textContent?.trim();
 
+interface TooltipContent {
+  text: string;
+  note?: string;
+  shortcut?: string;
+}
+
 /**
  * What the tooltip of `el` shows: its own text, and the whole of `cut`'s text while that is
  * cut off (with its own text beside it, when that says something else).
  */
-function tooltipText(el: HTMLElement, cut: HTMLElement | null): { text: string; note?: string } | undefined {
+function tooltipText(el: HTMLElement, cut: HTMLElement | null): TooltipContent | undefined {
   const own = el.dataset.tooltipVerbatim === undefined ? tx(el.dataset.tooltip) : el.dataset.tooltip;
+  const shortcut = el.dataset.tooltipShortcut;
   const whole = cut?.isConnected && isTruncated(cut) ? cut.textContent!.trim().replace(/\s+/g, " ") : undefined;
-  if (!whole) return own ? { text: own, note: el.dataset.tooltipShortcut } : undefined;
-  return { text: whole, note: own && !own.includes(whole) ? own : undefined };
+  if (!whole) return own ? { text: own, shortcut } : undefined;
+  return { text: whole, note: own && !own.includes(whole) ? own : undefined, shortcut };
 }
 
 interface Shown {
   text: string;
+  note?: string;
   shortcut?: string;
   x: number;
   y: number;
@@ -88,7 +98,8 @@ export function TooltipHost() {
       const stripe = el.dataset.tooltipStripe;
       setShown({
         text: shows.text,
-        shortcut: shows.note,
+        note: shows.note,
+        shortcut: shows.shortcut,
         x: -9999,
         y: -9999,
         placed: false,
@@ -147,52 +158,17 @@ export function TooltipHost() {
     const tip = tipRef.current;
     if (!anchor || !tip) return;
     let cancelled = false;
-    const preferred: Placement = shown.stripe === "right" ? "left" : shown.stripe === "left" ? "right" : "bottom";
-    const surfaces: DOMRect[] = [];
-    for (const el of document.querySelectorAll<HTMLElement>("[data-native-surface]")) {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) surfaces.push(rect);
-    }
-    const overlapsSurface = (x: number, y: number, width: number, height: number) =>
-      surfaces.some((s) => x < s.right && x + width > s.left && y < s.bottom && y + height > s.top);
-    void (async () => {
-      let pos = await computePosition(anchor, tip, {
-        placement: preferred,
-        strategy: "fixed",
-        middleware: [
-          offset(6),
-          flip({ padding: 6, ...(shown.stripe && { fallbackAxisSideDirection: "end" }) }),
-          shift({ padding: 6 }),
-        ],
-      });
-      // Native child webviews paint above HTML; move the tooltip clear of them when possible.
-      if (surfaces.length) {
-        const { width, height } = tip.getBoundingClientRect();
-        if (width > 0 && height > 0 && overlapsSurface(pos.x, pos.y, width, height)) {
-          const candidates: Placement[] = shown.stripe
-            ? ["top-end", "bottom-end", "top-start", "bottom-start", "top", "bottom"]
-            : ["top", "top-end", "top-start", "left", "right"];
-          for (const placement of candidates) {
-            // oxlint-disable-next-line no-await-in-loop -- placements are tried in order; the first clear one wins
-            const next = await computePosition(anchor, tip, {
-              placement,
-              strategy: "fixed",
-              middleware: [offset(6), shift({ padding: 6 })],
-            });
-            const inViewport =
-              next.x >= 0 &&
-              next.y >= 0 &&
-              next.x + width <= window.innerWidth &&
-              next.y + height <= window.innerHeight;
-            if (inViewport && !overlapsSurface(next.x, next.y, width, height)) {
-              pos = next;
-              break;
-            }
-          }
-        }
-      }
-      if (!cancelled) setShown((s) => (s ? { ...s, x: pos.x, y: pos.y, placed: true } : s));
-    })();
+    void computePosition(anchor, tip, {
+      placement: shown.stripe === "right" ? "left" : shown.stripe === "left" ? "right" : "bottom",
+      strategy: "fixed",
+      middleware: [
+        offset(6),
+        flip({ padding: 6, ...(shown.stripe && { fallbackAxisSideDirection: "end" }) }),
+        shift({ padding: 6 }),
+      ],
+    }).then(({ x, y }) => {
+      if (!cancelled) setShown((s) => (s ? { ...s, x, y, placed: true } : s));
+    });
     return () => {
       cancelled = true;
     };
@@ -203,11 +179,12 @@ export function TooltipHost() {
     <div
       ref={tipRef}
       role="tooltip"
-      className={clsx(styles.tooltip, shown.stripe && styles.stripe)}
+      className={clsx(styles.tooltip, shown.note && styles.withNote, shown.stripe && styles.stripe)}
       data-placed={shown.placed || undefined}
       style={{ left: shown.x, top: shown.y }}
     >
       <span className={styles.text}>{shown.text}</span>
+      {shown.note && <span className={styles.note}>{shown.note}</span>}
       {shown.shortcut && <span className={styles.shortcut}>{shown.shortcut}</span>}
     </div>,
     document.body,

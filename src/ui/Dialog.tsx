@@ -3,8 +3,7 @@ import { createPortal } from "react-dom";
 import clsx from "clsx";
 import { usePlatform } from "@/platform/platformInfo";
 import { Button, IconButton } from "./Button";
-import { Icon } from "./icons";
-import { FOCUSABLE, dismissPopups, onWindowDeactivate, openLayer, trapTab } from "./popupState";
+import { FOCUSABLE, dismissPopups, onWindowDeactivate, openLayer, trapTab, type LayerHandle } from "./popupState";
 import { PopupAncestry } from "./Popup";
 import { tx, useGivenTx } from "@/platform/i18n";
 import { selectableText } from "./selectableText";
@@ -43,6 +42,8 @@ export function useDialogPlatform(override?: DialogPlatform): DialogPlatform {
   const os = usePlatform((s) => s.os);
   return override ?? dialogPlatformOf(os);
 }
+
+const MAC_CLOSE_BUTTONS: readonly DialogButton[] = [{ label: "Close", role: "cancel" }];
 
 const MAC_ORDER: Record<DialogButtonRole, number> = { cancel: -10, extra: 0, default: 100 };
 
@@ -147,6 +148,13 @@ export interface DialogProps {
    * when what the dialog opens takes focus itself.
    */
   restoreFocus?: () => boolean;
+  /**
+   * False for a dialog that opens over work the user is typing into: it leaves the focus and the
+   * popups where they are and answers no key typed outside it until the user clicks into it,
+   * then behaves as any modal dialog (default: true). Read once at mount: remount the dialog
+   * (e.g. with a new `key`) to change it.
+   */
+  takesFocus?: boolean;
   /** @deprecated Dialogs never dim the window behind them; kept for call sites. */
   transparentBackdrop?: boolean;
   /** @deprecated Every centred dialog has window chrome; kept for call sites. */
@@ -217,7 +225,7 @@ function DialogInner({
   blockWorkbenchShortcuts = false,
   title,
   children,
-  buttons,
+  buttons: givenButtons,
   footerStart,
   onHelp,
   footer,
@@ -234,6 +242,7 @@ function DialogInner({
   dismissOnBackdrop,
   closeOnDeactivate,
   restoreFocus,
+  takesFocus = true,
   platform: platformOverride,
   icon,
   ...aria
@@ -244,6 +253,10 @@ function DialogInner({
   const given = useGivenTx();
   if (typeof title === "string") title = given(title);
   const popup = asPopup || position === "top" || (title == null && !icon);
+  // A macOS sheet has no close button of its own: one without footer buttons gets a Close button
+  // so it can still be closed with the mouse.
+  const buttons =
+    platform === "mac" && !popup && !icon && !givenButtons?.length && !footer ? MAC_CLOSE_BUTTONS : givenButtons;
   const onCloseRef = useRef(onClose);
   const buttonsRef = useRef(buttons);
   const restoreFocusRef = useRef(restoreFocus);
@@ -296,9 +309,14 @@ function DialogInner({
   useEffect(() => (blockWorkbenchShortcuts ? suspendKeyboardDispatch() : undefined), [blockWorkbenchShortcuts]);
 
   const ancestry = useRef(useContext(PopupAncestry));
+  const takesFocusRef = useRef(takesFocus);
   useEffect(() => {
-    dismissPopups(new Set(ancestry.current.flatMap((r) => (r.current === null ? [] : [r.current]))));
-    const layer = openLayer(() => ref.current);
+    // Opened by `engage`: on mount, or for a dialog that takes no focus, once focus enters it.
+    let layer: LayerHandle | null = null;
+    const engage = () => {
+      dismissPopups(new Set(ancestry.current.flatMap((r) => (r.current === null ? [] : [r.current]))));
+      layer = openLayer(() => ref.current);
+    };
     let previous = document.activeElement as HTMLElement | null;
     const el = ref.current;
     // Content first (an alert's checkbox is not content), then the default button; never the title bar's close button.
@@ -314,7 +332,10 @@ function DialogInner({
     const onFocusIn = (e: FocusEvent) => {
       const focused = e.target;
       if (!(focused instanceof HTMLElement)) return;
-      if (el?.contains(focused)) lastFocused = focused;
+      if (el?.contains(focused)) {
+        if (!layer) engage();
+        lastFocused = focused;
+      } else if (!layer) previous = focused;
       else if (!layer.containsFromHere(focused) && layer.isTop()) {
         // A newly mounted portal can focus before its layer's effect registers it.
         const overlay = focused.closest('[data-popup], [role="dialog"]');
@@ -326,9 +347,13 @@ function DialogInner({
       }
     };
     document.addEventListener("focusin", onFocusIn);
-    target?.focus({ preventScroll: true });
+    if (takesFocusRef.current) {
+      engage();
+      target?.focus({ preventScroll: true });
+    }
     const onKey = (e: KeyboardEvent) => {
-      if (!layer.isTop() || !ref.current) return;
+      if (!layer?.isTop() || !ref.current) return;
+      if (!takesFocusRef.current && !(e.target instanceof Node && ref.current.contains(e.target))) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -351,6 +376,7 @@ function DialogInner({
     return () => {
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("focusin", onFocusIn);
+      if (!layer) return;
       layer.release();
       if (previous?.isConnected && restoreFocusRef.current?.() !== false) previous.focus({ preventScroll: true });
     };
@@ -462,20 +488,9 @@ function DialogInner({
             </div>
           )
         ) : platform === "mac" ? (
+          // A sheet over the window, as the dialog windows look: the title heads the content, no
+          // window buttons of its own (Esc and Cancel or Close close it).
           <div className={clsx(styles.titleBar, styles.macTitleBar)} data-dialog-drag="" data-dialog-titlebar="">
-            <span className={styles.lights}>
-              <button
-                type="button"
-                tabIndex={-1}
-                className={clsx(styles.light, styles.lightClose)}
-                aria-label={tx("Close")}
-                onClick={onClose}
-              >
-                <Icon name="close" size={10} className={styles.lightGlyph} />
-              </button>
-              <button type="button" tabIndex={-1} disabled className={styles.light} aria-label={tx("Minimize")} />
-              <button type="button" tabIndex={-1} disabled className={styles.light} aria-label={tx("Zoom")} />
-            </span>
             <span className={styles.title}>{title}</span>
           </div>
         ) : (

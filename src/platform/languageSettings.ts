@@ -26,7 +26,7 @@ const DEFAULT_GO_BUILD_TAGS: GoBuildTags = {
   experiments: "",
 };
 
-/** An external formatter (Prettier, oxfmt, Biome, Ruff, Black) and the languages it formats. */
+/** An external formatter (Prettier, oxfmt, Biome, dprint, Ruff, Black) and the languages it formats. */
 interface ExternalFormatterValid {
   path: string;
   configurationDirectory: string;
@@ -64,9 +64,17 @@ const DEFAULT_BIOME_FORMATTER: ExternalFormatterValid = {
   languages: ["css", "graphql", "javascript", "javascriptreact", "typescript", "typescriptreact", "json", "jsonc"],
 };
 
+/** dprint formats what its configuration covers: no language list. */
+const DEFAULT_DPRINT_FORMATTER: ExternalFormatterValid = { ...DEFAULT_FORMATTER, languages: [] };
+
 const DEFAULT_PYTHON_FORMATTER: ExternalFormatterValid = {
   ...DEFAULT_FORMATTER,
   languages: ["python"],
+};
+
+const DEFAULT_RUFF_FORMATTER: LanguagesValid["ruff"] = {
+  ...DEFAULT_PYTHON_FORMATTER,
+  fixOnSave: false,
 };
 
 /** `languages.php.languageLevel` values, newest first; `""` = Auto (from `composer.json`). */
@@ -175,11 +183,19 @@ export interface LanguagesValid {
     showInterpreterPaths: boolean;
     /** Folders added to an interpreter's `sys.path`, by interpreter executable. */
     interpreterPaths: Record<string, string[]>;
+    /** Default test runner of gutter and context-menu runs (Settings › Python › Testing). */
+    testRunner: PythonTestRunner;
+    /** What Profile runs Python under (Settings › Python › Profiler). */
+    profiler: PythonProfiler;
+    /** matplotlib figures of Python runs go to the Plots tool window. */
+    showPlotsInToolWindow: boolean;
   };
   ruby: { interpreter: string };
   zig: { zig: string };
   /** Flutter SDK root; empty = `flutter` / `dart` on PATH. */
   flutter: { sdk: string };
+  /** `Xcode.app` (or its `Contents/Developer`) the project's Apple tools use; empty = `xcode-select`'s. */
+  swift: { xcode: string };
   node: {
     runTarget: string;
     interpreter: string;
@@ -212,7 +228,8 @@ export interface LanguagesValid {
   prettier: ExternalFormatterValid;
   oxfmt: ExternalFormatterValid;
   biome: ExternalFormatterValid;
-  ruff: ExternalFormatterValid;
+  dprint: ExternalFormatterValid;
+  ruff: ExternalFormatterValid & { fixOnSave: boolean };
   black: ExternalFormatterValid;
   java: {
     jdk: string;
@@ -301,6 +318,12 @@ export type FolderListKey =
   | "excluded"
   | "unmarked";
 
+export const PYTHON_TEST_RUNNERS = ["auto", "pytest", "unittest"] as const;
+export type PythonTestRunner = (typeof PYTHON_TEST_RUNNERS)[number];
+
+export const PYTHON_PROFILERS = ["auto", "cprofile", "py-spy"] as const;
+export type PythonProfiler = (typeof PYTHON_PROFILERS)[number];
+
 export const DEFAULT_LANGUAGES: LanguagesValid = {
   pluginFormatters: {},
   python: {
@@ -311,10 +334,14 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
     hideOtherProjectInterpreters: false,
     showInterpreterPaths: true,
     interpreterPaths: {},
+    testRunner: "auto",
+    profiler: "auto",
+    showPlotsInToolWindow: true,
   },
   ruby: { interpreter: "" },
   zig: { zig: "" },
   flutter: { sdk: "" },
+  swift: { xcode: "" },
   node: { runTarget: "", interpreter: "", packageManager: "", runtime: "" },
   php: { runTarget: "", interpreter: "", languageLevel: "", includePaths: [], stubs: [], phpstanConfig: "" },
   rust: { toolchain: "", stdlib: "", checkOnSave: true, checkCommand: "check", rustfmtArgs: "" },
@@ -329,7 +356,8 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
   prettier: DEFAULT_FORMATTER,
   oxfmt: DEFAULT_FORMATTER,
   biome: DEFAULT_BIOME_FORMATTER,
-  ruff: DEFAULT_PYTHON_FORMATTER,
+  dprint: DEFAULT_DPRINT_FORMATTER,
+  ruff: DEFAULT_RUFF_FORMATTER,
   black: DEFAULT_PYTHON_FORMATTER,
   java: {
     jdk: "",
@@ -395,6 +423,24 @@ export function normalizeFolder(path: string): string {
     .replace(/^\/+|\/+$/g, "");
 }
 
+/**
+ * A Project Structure library class entry (a jar, a folder, or a folder with a `*.jar` or recursive
+ * jar glob; absolute or relative) as a `/` path relative to `root` when inside it, plus its glob.
+ */
+export function libraryClassEntry(
+  entry: string,
+  root: string,
+): { path: string; glob: "none" | "shallow" | "recursive" } | null {
+  let s = entry.trim().replace(/\\/g, "/");
+  if (!s) return null;
+  let glob: "none" | "shallow" | "recursive" = "none";
+  if (s.endsWith("/**/*.jar")) [s, glob] = [s.slice(0, -"/**/*.jar".length), "recursive"];
+  else if (s.endsWith("/*.jar")) [s, glob] = [s.slice(0, -"/*.jar".length), "shallow"];
+  const base = root.replace(/\\/g, "/").replace(/\/+$/, "");
+  const path = s === base ? "" : s.startsWith(`${base}/`) ? s.slice(base.length + 1) : s;
+  return { path: normalizeFolder(path), glob };
+}
+
 /** A stored preview font size within IDEA's 8..72, or `null` (follow the editor font). */
 const previewSize = (v: unknown): number | null =>
   typeof v === "number" && Number.isFinite(v) ? Math.min(72, Math.max(8, Math.round(v))) : null;
@@ -432,6 +478,14 @@ function validateFormatter(raw: unknown, d = DEFAULT_FORMATTER): ExternalFormatt
   };
 }
 
+function validateRuffFormatter(raw: unknown): LanguagesValid["ruff"] {
+  const ruff = obj(raw);
+  return {
+    ...validateFormatter(ruff, DEFAULT_RUFF_FORMATTER),
+    fixOnSave: bool(ruff.fixOnSave, DEFAULT_RUFF_FORMATTER.fixOnSave),
+  };
+}
+
 export function validateLanguages(raw: unknown): LanguagesValid {
   const d = DEFAULT_LANGUAGES;
   const l = obj(raw);
@@ -439,6 +493,7 @@ export function validateLanguages(raw: unknown): LanguagesValid {
   const ruby = obj(l.ruby);
   const zig = obj(l.zig);
   const flutter = obj(l.flutter);
+  const swift = obj(l.swift);
   const node = obj(l.node);
   const php = obj(l.php);
   const rust = obj(l.rust);
@@ -466,10 +521,14 @@ export function validateLanguages(raw: unknown): LanguagesValid {
       interpreterPaths: Object.fromEntries(
         Object.entries(obj(py.interpreterPaths)).map(([python, paths]) => [python, strings(paths)]),
       ),
+      testRunner: oneOf(py.testRunner, PYTHON_TEST_RUNNERS, d.python.testRunner),
+      profiler: oneOf(py.profiler, PYTHON_PROFILERS, d.python.profiler),
+      showPlotsInToolWindow: bool(py.showPlotsInToolWindow, d.python.showPlotsInToolWindow),
     },
     ruby: { interpreter: text(ruby.interpreter, d.ruby.interpreter) },
     zig: { zig: text(zig.zig, d.zig.zig) },
     flutter: { sdk: text(flutter.sdk, d.flutter.sdk) },
+    swift: { xcode: text(swift.xcode, d.swift.xcode) },
     node: {
       runTarget: text(node.runTarget, ""),
       interpreter: text(node.interpreter, d.node.interpreter),
@@ -511,7 +570,8 @@ export function validateLanguages(raw: unknown): LanguagesValid {
     prettier: validateFormatter(l.prettier),
     oxfmt: validateFormatter(l.oxfmt),
     biome: validateFormatter(l.biome, DEFAULT_BIOME_FORMATTER),
-    ruff: validateFormatter(l.ruff, DEFAULT_PYTHON_FORMATTER),
+    dprint: validateFormatter(l.dprint, DEFAULT_DPRINT_FORMATTER),
+    ruff: validateRuffFormatter(l.ruff),
     black: validateFormatter(l.black, DEFAULT_PYTHON_FORMATTER),
     java: {
       jdk: text(java.jdk, d.java.jdk),

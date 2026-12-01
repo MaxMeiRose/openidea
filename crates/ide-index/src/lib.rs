@@ -19,6 +19,7 @@ use std::time::Duration;
 mod data;
 mod filter;
 mod matching;
+pub mod python_library;
 mod store;
 mod worker;
 
@@ -257,7 +258,8 @@ impl ProjectIndex {
     }
 
     /// Bounded file inventory for background plugin indexers; honors the same
-    /// project/exclude scope as search and never walks the filesystem.
+    /// project/exclude scope as search, leaves VCS-ignored files out and never
+    /// walks the filesystem.
     pub fn files_with_extensions(&self, extensions: &[String], limit: usize) -> Vec<PathBuf> {
         self.shared
             .data
@@ -265,6 +267,7 @@ impl ProjectIndex {
             .files
             .iter()
             .flatten()
+            .filter(|f| !f.ignored)
             .filter(|f| f.path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.iter().any(|x| x == e)))
             .take(limit)
             .map(|f| f.path.clone())
@@ -389,6 +392,11 @@ impl ProjectIndex {
         limit: usize,
     ) -> Vec<SymbolMatch> {
         matching::symbols_named_within(&self.shared.data.read(), name, kind, roots, limit)
+    }
+
+    /// Symbols of `kind` whose name starts with `prefix`, by path then position.
+    pub fn symbols_prefixed(&self, prefix: &str, kind: SymbolKind, limit: usize) -> Vec<SymbolMatch> {
+        matching::symbols_prefixed(&self.shared.data.read(), prefix, kind, limit)
     }
 
     /// Symbols named exactly one of `names` whose file is inside `root`, at most `limit` per name.

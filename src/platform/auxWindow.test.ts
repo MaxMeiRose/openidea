@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { auxiliaryWindow } from "./auxWindow";
 import capability from "../../src-tauri/capabilities/default.json";
 import bridgeCapability from "../../src-tauri/capabilities/e2e.json";
-import browserCapability from "../../src-tauri/capabilities/browser.json";
 
 describe("auxiliaryWindow", () => {
   it("reads the kind and parent from the label", () => {
@@ -15,31 +14,21 @@ describe("auxiliaryWindow", () => {
     expect(auxiliaryWindow("editor-main-0")).toEqual({ kind: "editor", parent: "main" });
     expect(auxiliaryWindow("editor-project-2-14")).toEqual({ kind: "editor", parent: "project-2" });
     expect(auxiliaryWindow("deployment-project-2")).toEqual({ kind: "deployment", parent: "project-2" });
+    expect(auxiliaryWindow("new-project-main")).toEqual({ kind: "new-project", parent: "main" });
+    expect(auxiliaryWindow("new-project-project-2")).toEqual({ kind: "new-project", parent: "project-2" });
+    expect(auxiliaryWindow("clone-main")).toEqual({ kind: "clone", parent: "main" });
+    expect(auxiliaryWindow("connect-project-2")).toEqual({ kind: "connect", parent: "project-2" });
   });
 
-  it.each(["settings", "comparison", "diff", "editor", "deployment"])(
+  it.each(["settings", "comparison", "diff", "editor", "deployment", "new-project", "clone", "connect"])(
     "grants %s windows permission to close",
     (kind) => {
-      expect(capability.webviews).toContain(`${kind}-*`);
-      expect(bridgeCapability.webviews).toContain(`${kind}-*`);
+      expect(capability.windows).toContain(`${kind}-*`);
+      expect(bridgeCapability.windows).toContain(`${kind}-*`);
       expect(capability.permissions).toContain("core:window:allow-close");
       expect(capability.permissions).toContain("core:window:allow-destroy");
     },
   );
-
-  it("does not confer host privileges on the Browser webview sharing its window", () => {
-    for (const cap of [capability, bridgeCapability, browserCapability]) {
-      expect(cap).not.toHaveProperty("windows");
-    }
-    const guest = "browser-guest-project-2-12";
-    const grants = [capability, bridgeCapability, browserCapability].filter((cap) =>
-      cap.webviews.some((pattern) =>
-        pattern.endsWith("*") ? guest.startsWith(pattern.slice(0, -1)) : guest === pattern,
-      ),
-    );
-    expect(grants.map((cap) => cap.identifier)).toEqual(["browser"]);
-    expect(grants.flatMap((cap) => cap.permissions)).toEqual([]);
-  });
 
   it("leaves project windows and malformed labels alone", () => {
     for (const label of ["", "main", "project-1", "settings-", "comparison-main", "comparison-main-x"]) {

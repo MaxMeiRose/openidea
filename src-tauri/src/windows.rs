@@ -6,7 +6,7 @@
 //! (`window_take_launch`), and re-taken whenever [`LAUNCH_EVENT`] fires (a
 //! second app instance asking an already-loaded window to open a path).
 //!
-//! Auxiliary windows ([`AuxKind`]: Settings, Compare with Local, Diff, Sync with Deployed) belong to a project window and share its project (see
+//! Auxiliary windows ([`AuxKind`]: Settings, Compare with Local, Diff, Sync with Deployed, New Project, Get from VCS, Remote Development) belong to a project window and share its project (see
 //! [`AppState::project`]). Their labels name the kind and the parent
 //! (`settings-main`, `comparison-project-2-3`, `diff-main-0`); their [`Launch`] says what to show.
 
@@ -46,6 +46,12 @@ const EDITOR_SIZE: (f64, f64) = (1100.0, 720.0);
 const EDITOR_MIN_SIZE: (f64, f64) = (640.0, 360.0);
 const DEPLOYMENT_SIZE: (f64, f64) = (1400.0, 900.0);
 const DEPLOYMENT_MIN_SIZE: (f64, f64) = (800.0, 500.0);
+const NEW_PROJECT_SIZE: (f64, f64) = (860.0, 620.0);
+const NEW_PROJECT_MIN_SIZE: (f64, f64) = (720.0, 480.0);
+const CLONE_SIZE: (f64, f64) = (920.0, 620.0);
+const CLONE_MIN_SIZE: (f64, f64) = (640.0, 420.0);
+const CONNECT_SIZE: (f64, f64) = (600.0, 460.0);
+const CONNECT_MIN_SIZE: (f64, f64) = (520.0, 380.0);
 
 /// What a freshly opened window should do once its frontend is up.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -83,6 +89,9 @@ pub struct Launch {
     /// Editor windows: the file to show (Open in New Window → lightweight aux editor).
     #[serde(default)]
     pub editor: Option<Box<EditorLaunch>>,
+    /// Get from VCS windows: the repository URL to fill in.
+    #[serde(default)]
+    pub clone_url: Option<String>,
 }
 
 /// What a lightweight editor window shows: a file, with optional caret / selection (0-based), or
@@ -290,7 +299,7 @@ pub(crate) fn reopen_saved_window(app: &AppHandle, path: &Path) -> IdeResult<Opt
     };
     if let Some(remote) = launch.remote.clone() {
         let open = app.try_state::<AppState>().and_then(|s| s.remote_dev.window_of(&remote.target, &remote.path));
-        if let Some(w) = open.and_then(|label| app.workbench_window(&label)) {
+        if let Some(w) = open.and_then(|label| app.get_webview_window(&label)) {
             return Ok(Some(w));
         }
         let title = remote
@@ -310,7 +319,6 @@ pub(crate) fn reopen_saved_window(app: &AppHandle, path: &Path) -> IdeResult<Opt
 
 #[derive(Default)]
 pub struct WindowsState {
-    primary: Mutex<HashMap<String, WebviewWindow>>,
     pub groups: Mutex<ide_workspace::window_groups::WindowGroups>,
     pub groups_restored: AtomicBool,
     /// Serialises writes of the saved session. Holds the previous run's session once read: it is
@@ -337,6 +345,9 @@ pub struct WindowsState {
     restart: AtomicBool,
     /// Numbers windows of kinds that can open several times per project window.
     aux_serial: AtomicU64,
+    /// Auxiliary windows being built: commands run in parallel, so a burst of the same request
+    /// (Settings pressed repeatedly) would otherwise pass the already-open check together.
+    creating: Mutex<HashSet<String>>,
     /// Logical sizes remembered per [`AuxKind`] on macOS (`auxiliary-windows.json`), avoiding
     /// `tauri-plugin-window-state`'s physical-pixel scale-factor drift across mixed-DPI displays.
     #[cfg(target_os = "macos")]
@@ -356,47 +367,6 @@ pub(crate) struct AuxGeometry {
     pub height: f64,
     #[serde(default)]
     pub maximized: bool,
-}
-
-/// Tauri's WebviewWindow lookup and command argument both stop matching as soon as a
-/// window has a second webview. Keep addressing its original, trusted workbench instead.
-pub(crate) trait WorkbenchWindows {
-    fn workbench_window(&self, label: &str) -> Option<WebviewWindow>;
-    fn workbench_windows(&self) -> HashMap<String, WebviewWindow>;
-}
-
-impl WorkbenchWindows for AppHandle {
-    fn workbench_window(&self, label: &str) -> Option<WebviewWindow> {
-        self.state::<WindowsState>().primary.lock().get(label).cloned()
-    }
-    fn workbench_windows(&self) -> HashMap<String, WebviewWindow> {
-        self.state::<WindowsState>().primary.lock().clone()
-    }
-}
-
-pub struct WorkbenchWindow(WebviewWindow);
-
-impl std::ops::Deref for WorkbenchWindow {
-    type Target = WebviewWindow;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<'a> tauri::ipc::CommandArg<'a, tauri::Wry> for WorkbenchWindow {
-    fn from_command(item: tauri::ipc::CommandItem<'a, tauri::Wry>) -> Result<Self, tauri::ipc::InvokeError> {
-        let view = item.message.webview_ref();
-        view.app_handle()
-            .workbench_window(view.label())
-            .map(Self)
-            .ok_or_else(|| tauri::ipc::InvokeError::from("Not a workbench webview"))
-    }
-}
-
-impl specta::function::FunctionArg for WorkbenchWindow {
-    fn to_datatype(_: &mut specta::Types) -> Option<specta::datatype::DataType> {
-        None
-    }
 }
 
 #[derive(Default)]
@@ -632,8 +602,12 @@ impl WindowsState {
         *self.last_focused.lock() = Some(label.to_owned());
     }
 
+    /// Claims the creation of window `label`; `None` while another request is already building it.
+    fn begin_creating(&self, label: &str) -> Option<CreatingWindow<'_>> {
+        self.creating.lock().insert(label.to_owned()).then(|| CreatingWindow { state: self, label: label.to_owned() })
+    }
+
     pub fn forget(&self, label: &str) {
-        self.primary.lock().remove(label);
         self.close_settled(label);
         {
             let mut launches = self.launches.lock();
@@ -681,11 +655,22 @@ pub enum AuxKind {
     Diff,
     Editor,
     Deployment,
+    NewProject,
+    Clone,
+    Connect,
 }
 
 impl AuxKind {
-    const ALL: [AuxKind; 5] =
-        [AuxKind::Settings, AuxKind::Comparison, AuxKind::Diff, AuxKind::Editor, AuxKind::Deployment];
+    const ALL: [AuxKind; 8] = [
+        AuxKind::Settings,
+        AuxKind::Comparison,
+        AuxKind::Diff,
+        AuxKind::Editor,
+        AuxKind::Deployment,
+        AuxKind::NewProject,
+        AuxKind::Clone,
+        AuxKind::Connect,
+    ];
 
     /// Label prefix, and the key of the one remembered geometry shared by every window of the kind.
     pub fn name(self) -> &'static str {
@@ -695,6 +680,9 @@ impl AuxKind {
             AuxKind::Diff => "diff",
             AuxKind::Editor => "editor",
             AuxKind::Deployment => "deployment",
+            AuxKind::NewProject => "new-project",
+            AuxKind::Clone => "clone",
+            AuxKind::Connect => "connect",
         }
     }
 
@@ -706,17 +694,23 @@ impl AuxKind {
     /// Shows the project's documents: gets its parent's events and edits made in sibling windows,
     /// and asks about its own unsaved changes before the parent closes it.
     pub fn shares_documents(self) -> bool {
-        self != AuxKind::Settings
+        !self.dialog()
     }
 
-    /// Has no actions of its own: menu items run in its project window.
-    fn runs_menu_in_parent(self) -> bool {
-        self == AuxKind::Settings
+    /// Has no actions of its own: menu items run in its project window, which owns the menu.
+    pub fn runs_menu_in_parent(self) -> bool {
+        self.dialog()
     }
 
     /// Needs its parent to have a project open.
     fn needs_project(self) -> bool {
-        self != AuxKind::Settings
+        !self.dialog()
+    }
+
+    /// A dialog in its own window (Settings, New Project, Get from VCS, Remote Development):
+    /// works without the parent's project or documents, and leaves the menu to the parent.
+    fn dialog(self) -> bool {
+        matches!(self, AuxKind::Settings | AuxKind::NewProject | AuxKind::Clone | AuxKind::Connect)
     }
 
     pub fn min_size(self) -> (f64, f64) {
@@ -726,6 +720,9 @@ impl AuxKind {
             AuxKind::Diff => DIFF_MIN_SIZE,
             AuxKind::Editor => EDITOR_MIN_SIZE,
             AuxKind::Deployment => DEPLOYMENT_MIN_SIZE,
+            AuxKind::NewProject => NEW_PROJECT_MIN_SIZE,
+            AuxKind::Clone => CLONE_MIN_SIZE,
+            AuxKind::Connect => CONNECT_MIN_SIZE,
         }
     }
 
@@ -736,6 +733,9 @@ impl AuxKind {
             AuxKind::Diff => DIFF_SIZE,
             AuxKind::Editor => EDITOR_SIZE,
             AuxKind::Deployment => DEPLOYMENT_SIZE,
+            AuxKind::NewProject => NEW_PROJECT_SIZE,
+            AuxKind::Clone => CLONE_SIZE,
+            AuxKind::Connect => CONNECT_SIZE,
         }
     }
 }
@@ -819,7 +819,7 @@ pub fn state_key(label: &str) -> &str {
 
 /// `parent`'s auxiliary windows that show its project's documents.
 pub fn document_windows(app: &AppHandle, parent: &str) -> Vec<String> {
-    app.workbench_windows()
+    app.webview_windows()
         .into_keys()
         .filter(|label| auxiliary(label).is_some_and(|(kind, p)| kind.shares_documents() && p == parent))
         .collect()
@@ -829,7 +829,7 @@ pub fn document_windows(app: &AppHandle, parent: &str) -> Vec<String> {
 /// Windows with documents are destroyed: the parent's leave guard has already settled their
 /// unsaved changes (`closeAuxiliaryWindows` in the UI).
 pub fn close_auxiliary_windows(app: &AppHandle, parent: &str) {
-    for (label, window) in app.workbench_windows() {
+    for (label, window) in app.webview_windows() {
         match auxiliary(&label) {
             Some((kind, p)) if p == parent && kind.shares_documents() => drop(window.destroy()),
             Some((_, p)) if p == parent => drop(window.close()),
@@ -840,7 +840,7 @@ pub fn close_auxiliary_windows(app: &AppHandle, parent: &str) {
 
 /// Project windows, excluding auxiliary windows, for counting and cycling.
 pub fn project_window_labels(app: &AppHandle) -> Vec<String> {
-    sorted_labels(app.workbench_windows().keys().map(String::as_str).filter(|l| auxiliary_parent(l).is_none()))
+    sorted_labels(app.webview_windows().keys().map(String::as_str).filter(|l| auxiliary_parent(l).is_none()))
 }
 
 /// Sort key: `main` first, then `project-<n>` by n, then anything else.
@@ -975,7 +975,7 @@ pub fn start_quit(app: &AppHandle) {
     }
     let mut any_sent = false;
     for label in labels {
-        if let Some(window) = app.workbench_window(&label)
+        if let Some(window) = app.get_webview_window(&label)
             && window.close().is_ok()
         {
             any_sent = true;
@@ -1007,7 +1007,7 @@ pub fn continue_quit(app: &AppHandle, closed: Option<&str>) {
     // Close any window that appeared after Quit began and was not yet asked to close.
     for label in remaining {
         if !state.is_closing(&label)
-            && let Some(window) = app.workbench_window(&label)
+            && let Some(window) = app.get_webview_window(&label)
         {
             state.close_requested(&label);
             if window.close().is_err() {
@@ -1020,7 +1020,7 @@ pub fn continue_quit(app: &AppHandle, closed: Option<&str>) {
 /// The window whose open project is `root` (already canonical).
 pub fn find_project_window(app: &AppHandle, root: &Path) -> Option<WebviewWindow> {
     let state = app.try_state::<AppState>()?;
-    app.workbench_windows().into_iter().filter(|(label, _)| auxiliary_parent(label).is_none()).find_map(|(label, w)| {
+    app.webview_windows().into_iter().filter(|(label, _)| auxiliary_parent(label).is_none()).find_map(|(label, w)| {
         let project = state.project(&label).ok()?;
         (project.root == root && !project.light).then_some(w)
     })
@@ -1039,7 +1039,7 @@ fn send_files_at(app: &AppHandle, window: &WebviewWindow, files: Vec<PathBuf>, p
 
 /// The focused window, else the last focused, else any.
 pub fn target_window(app: &AppHandle) -> Option<WebviewWindow> {
-    let windows = app.workbench_windows();
+    let windows = app.webview_windows();
     if let Some(w) = windows.values().find(|w| w.is_focused().unwrap_or(false)) {
         return Some(w.clone());
     }
@@ -1112,13 +1112,17 @@ fn build_project_window(app: &AppHandle, mut config: WindowConfig) -> IdeResult<
         (config.min_width, config.min_height) = (Some(min.0), Some(min.1));
     }
     let window = WebviewWindowBuilder::from_config(app, &config)
-        .and_then(|b| dev_font_preferences(webview_profile(app, b)).on_new_window(open_popup_in_browser).build())
+        .and_then(|b| {
+            macos_webview_configuration(app, webview_profile(app, b)).on_new_window(open_popup_in_browser).build()
+        })
         .map_err(|e| IdeError::internal(format!("cannot create window: {e}")))?;
-    app.state::<WindowsState>().primary.lock().insert(window.label().into(), window.clone());
     #[cfg(target_os = "linux")]
     decorate_csd(&window);
     #[cfg(target_os = "macos")]
-    crate::page_swipe::install(&window);
+    {
+        suppress_window_writing_tools_affordance(&window);
+        crate::page_swipe::install(&window);
+    }
     apply_zoom(app, &window);
     #[cfg(target_os = "macos")]
     align_titlebar(app, &window, app.try_state::<WindowsState>().is_some_and(|w| w.opens_project(window.label())));
@@ -1229,7 +1233,7 @@ fn create_window_for(
     let tab_target = if _restoring { None } else { crate::macos::new_project_tab_target(app, &launch)? };
     // The label is free only until the window exists, so concurrent opens take turns.
     let creating = CREATING.lock();
-    let windows = app.workbench_windows();
+    let windows = app.webview_windows();
     let label = next_label(windows.keys().map(String::as_str));
     let mut config = window_config(app)?;
     config.label = label.clone();
@@ -1365,7 +1369,7 @@ pub fn open_remote_window(
     new_window: bool,
 ) -> IdeResult<OpenOutcome> {
     tracing::info!("open_remote_window {target:?}:{path} new_window={new_window}");
-    let windows = app.workbench_windows();
+    let windows = app.webview_windows();
     let open = app.try_state::<AppState>().and_then(|s| s.remote_dev.window_of(target, path));
     if let Some(w) = open.and_then(|label| windows.get(&label)) {
         focus(w);
@@ -1649,18 +1653,18 @@ pub(crate) fn run_open_at(
     for step in steps {
         match step {
             OpenStep::Focus(label) => {
-                if let Some(w) = app.workbench_window(&label) {
+                if let Some(w) = app.get_webview_window(&label) {
                     focus(&w);
                 }
             }
-            OpenStep::Files(label, files) => match app.workbench_window(&label) {
+            OpenStep::Files(label, files) => match app.get_webview_window(&label) {
                 Some(w) => send_files_at(app, &w, files, positions),
                 None => windows.add_files_at(&label, files, positions),
             },
             OpenStep::Launch(label, mut launch) => {
                 launch.add_positions(positions);
                 windows.set_launch(&label, *launch);
-                if let Some(w) = app.workbench_window(&label) {
+                if let Some(w) = app.get_webview_window(&label) {
                     let _ = app.emit_to(&label, LAUNCH_EVENT, ());
                     focus(&w);
                 }
@@ -1719,7 +1723,7 @@ fn dispatch_cli(app: &AppHandle, args: Vec<String>, cwd: String) {
     {
         let target = target_window(app)
             .filter(|window| auxiliary_parent(window.label()).is_none())
-            .or_else(|| project_window_labels(app).into_iter().find_map(|label| app.workbench_window(&label)));
+            .or_else(|| project_window_labels(app).into_iter().find_map(|label| app.get_webview_window(&label)));
         if let Some(window) = target {
             let _ = app.emit_to(
                 window.label(),
@@ -1801,7 +1805,7 @@ fn open_diff_files_at(app: &AppHandle, diff: DiffFilesLaunch, wait_for_window: b
             && matches!(holds(app, window.label()), Holds::Nothing | Holds::Project(_) | Holds::LightEdit)
     };
     let target = target_window(app).filter(local).or_else(|| {
-        project_window_labels(app).into_iter().filter_map(|label| app.workbench_window(&label)).find(local)
+        project_window_labels(app).into_iter().filter_map(|label| app.get_webview_window(&label)).find(local)
     });
     if let Some(window) = target {
         app.state::<WindowsState>().add_diff(window.label(), diff);
@@ -1866,7 +1870,7 @@ fn drain_cli(app: &AppHandle) {
 }
 
 pub fn cycle(app: &AppHandle, current: &str, forward: bool) {
-    let windows = app.workbench_windows();
+    let windows = app.webview_windows();
     let sorted = project_window_labels(app);
     if let Some(w) = cycle_target(&sorted, current, forward).and_then(|l| windows.get(&l)) {
         focus(w);
@@ -1886,6 +1890,18 @@ pub struct AuxWindow {
 
 /// Opens an auxiliary window of `caller`'s project window, centred over it. A matching window
 /// receives the new launch ([`LAUNCH_EVENT`]) and is focused.
+/// Releases a [`WindowsState::begin_creating`] claim once the window exists (or failed to).
+struct CreatingWindow<'a> {
+    state: &'a WindowsState,
+    label: String,
+}
+
+impl Drop for CreatingWindow<'_> {
+    fn drop(&mut self) {
+        self.state.creating.lock().remove(&self.label);
+    }
+}
+
 pub fn open_auxiliary_window(app: &AppHandle, caller: &WebviewWindow, aux: AuxWindow) -> IdeResult<()> {
     // Asked from an auxiliary window itself: open it for that window's parent.
     let parent_label = auxiliary_parent(caller.label()).unwrap_or(caller.label()).to_owned();
@@ -1903,7 +1919,15 @@ pub fn open_auxiliary_window(app: &AppHandle, caller: &WebviewWindow, aux: AuxWi
     } else {
         format!("{}-{parent_label}", aux.kind.name())
     };
-    if let Some(existing) = app.workbench_window(&label) {
+    // Already being built for an earlier request: that window shows and focuses itself. Claimed
+    // before the check below, so a request arriving as the build finishes finds the window.
+    let Some(_creating) = windows.begin_creating(&label) else {
+        if aux.launch != Launch::default() {
+            windows.set_launch(&label, aux.launch);
+        }
+        return Ok(());
+    };
+    if let Some(existing) = app.get_webview_window(&label) {
         if aux.launch != Launch::default() {
             windows.set_launch(&label, aux.launch);
             let _ = app.emit_to(label.as_str(), LAUNCH_EVENT, ());
@@ -1911,7 +1935,7 @@ pub fn open_auxiliary_window(app: &AppHandle, caller: &WebviewWindow, aux: AuxWi
         focus(&existing);
         return Ok(());
     }
-    let parent = app.workbench_window(&parent_label).ok_or_else(|| IdeError::not_found("no parent window"))?;
+    let parent = app.get_webview_window(&parent_label).ok_or_else(|| IdeError::not_found("no parent window"))?;
     let mut config = window_config(app)?;
     config.label = label.clone();
     config.title = aux.title.into();
@@ -1951,15 +1975,18 @@ pub fn open_auxiliary_window(app: &AppHandle, caller: &WebviewWindow, aux: AuxWi
     // display's Space, so macOS keeps it too.
     #[cfg(target_os = "linux")]
     let builder = builder.and_then(|b| b.parent(&parent));
-    let window = builder.and_then(|b| dev_font_preferences(webview_profile(app, b)).build()).map_err(|e| {
-        windows.forget(&label);
-        IdeError::internal(format!("cannot create {} window: {e}", aux.kind.name()))
-    })?;
-    windows.primary.lock().insert(label.clone(), window.clone());
+    let window =
+        builder.and_then(|b| macos_webview_configuration(app, webview_profile(app, b)).build()).map_err(|e| {
+            windows.forget(&label);
+            IdeError::internal(format!("cannot create {} window: {e}", aux.kind.name()))
+        })?;
     #[cfg(target_os = "linux")]
     decorate_csd(&window);
     #[cfg(target_os = "macos")]
-    crate::page_swipe::install(&window);
+    {
+        suppress_window_writing_tools_affordance(&window);
+        crate::page_swipe::install(&window);
+    }
     apply_zoom(app, &window);
     #[cfg(target_os = "macos")]
     align_titlebar(app, &window, false);
@@ -2039,7 +2066,7 @@ pub fn open_settings_from_menu(app: &AppHandle, target: &WebviewWindow, action: 
     else {
         return false;
     };
-    let Some(parent) = app.workbench_window(parent_label) else {
+    let Some(parent) = app.get_webview_window(parent_label) else {
         return false;
     };
     match open_settings_window(app, &parent, page, new_projects, None) {
@@ -2166,6 +2193,60 @@ pub fn open_deployment_window(
             size: AuxKind::Deployment.default_size(),
             min_size: AuxKind::Deployment.min_size(),
             launch: Launch { deployment: Some(DeploymentLaunch { server, paths }), ..Default::default() },
+            background,
+        },
+    )
+}
+
+/// Opens (or focuses) the New Project window of `parent`'s project window: a separate window
+/// centred over it, so the wizard can be moved and sized on its own.
+pub fn open_new_project_window(app: &AppHandle, parent: &WebviewWindow, background: Option<String>) -> IdeResult<()> {
+    open_auxiliary_window(
+        app,
+        parent,
+        AuxWindow {
+            kind: AuxKind::NewProject,
+            title: "New Project",
+            size: AuxKind::NewProject.default_size(),
+            min_size: AuxKind::NewProject.min_size(),
+            launch: Launch::default(),
+            background,
+        },
+    )
+}
+
+/// Opens (or focuses, filling in `url`) the Get from VCS window of `parent`'s project window.
+pub fn open_clone_window(
+    app: &AppHandle,
+    parent: &WebviewWindow,
+    url: Option<String>,
+    background: Option<String>,
+) -> IdeResult<()> {
+    open_auxiliary_window(
+        app,
+        parent,
+        AuxWindow {
+            kind: AuxKind::Clone,
+            title: "Get from Version Control",
+            size: AuxKind::Clone.default_size(),
+            min_size: AuxKind::Clone.min_size(),
+            launch: Launch { clone_url: url.filter(|u| !u.trim().is_empty()), ..Default::default() },
+            background,
+        },
+    )
+}
+
+/// Opens (or focuses) the Remote Development window of `parent`'s project window.
+pub fn open_connect_window(app: &AppHandle, parent: &WebviewWindow, background: Option<String>) -> IdeResult<()> {
+    open_auxiliary_window(
+        app,
+        parent,
+        AuxWindow {
+            kind: AuxKind::Connect,
+            title: "Remote Development",
+            size: AuxKind::Connect.default_size(),
+            min_size: AuxKind::Connect.min_size(),
+            launch: Launch::default(),
             background,
         },
     )
@@ -2488,41 +2569,270 @@ fn webview_profile<'a>(
     builder
 }
 
-/// Reproduce WKWebView's user-font restriction before WKWebView creation. The
-/// private selector and environment override are absent from release builds.
-#[cfg(all(debug_assertions, target_os = "macos"))]
-fn dev_font_preferences(
-    builder: WebviewWindowBuilder<'_, tauri::Wry, AppHandle>,
-) -> WebviewWindowBuilder<'_, tauri::Wry, AppHandle> {
+/// Configure macOS `WKWebViewConfiguration` before `WKWebView` creation:
+/// - Disable WebKit's `PreferPageRenderingUpdatesNear60FPSEnabled` cap so ProMotion and other
+///   high-refresh displays (120Hz+) drive scrolling, `requestAnimationFrame`, and viewport updates
+///   at native refresh rate instead of throttling page rendering updates to 60fps.
+/// - Disable macOS 15+ Apple Intelligence Writing Tools (`writingToolsBehavior = None`) and, on
+///   macOS 27 where `WKWebView` ignores `writingToolsBehavior = None` for the Siri selection
+///   affordance (WebKit bug 327446), also disable `TextInputClientSelectionUpdatesEnabled` on
+///   `WKPreferences` and override `allowsWritingToolsAffordance` on `WryWebView` so the floating
+///   affordance never appears over Markdown previews, Quick Documentation, chat, or editors.
+/// - In debug builds, optionally reproduce WKWebView's user-font restriction when
+///   `OPENIDEA_DEV_DISALLOW_USER_FONTS=1` is set (absent from release builds).
+#[cfg(target_os = "macos")]
+fn macos_webview_configuration<'a>(
+    app: &AppHandle,
+    builder: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
+) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    match build_macos_webview_configuration(app) {
+        Some(config) => builder.with_webview_configuration(config),
+        None => builder,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_webview_configuration(
+    app: &AppHandle,
+) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
+    build_macos_webview_configuration_with(|f| app.run_on_main_thread(f))
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_webview_configuration_with(
+    run_on_main_thread: impl FnOnce(Box<dyn FnOnce() + Send>) -> tauri::Result<()>,
+) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
+    const ON_MAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    struct SendConfig(objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>);
+    // SAFETY: Created and configured exclusively on the main thread, then moved untouched into
+    // `WebviewWindowBuilder::with_webview_configuration`, which transfers it back to the main
+    // thread when Wry constructs the WKWebView.
+    unsafe impl Send for SendConfig {}
+
+    let make = |mtm: objc2::MainThreadMarker| {
+        let config = unsafe { objc2_web_kit::WKWebViewConfiguration::new(mtm) };
+        configure_macos_webview_configuration(&config).then_some(SendConfig(config))
+    };
+
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        return make(mtm).map(|c| c.0);
+    }
+
+    // Secondary project windows (`spawn_window`) and auxiliary windows (`open_auxiliary_window`)
+    // build off the main thread; create the configuration on the AppKit main thread and fall back
+    // to the default builder if the event loop cannot service it.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if let Err(err) = run_on_main_thread(Box::new(move || {
+        let result = objc2::MainThreadMarker::new().and_then(make);
+        let _ = tx.send(result);
+    })) {
+        tracing::warn!("could not schedule macOS WKWebViewConfiguration on main thread: {err}");
+        return None;
+    }
+    match rx.recv_timeout(ON_MAIN_TIMEOUT) {
+        Ok(Some(config)) => Some(config.0),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!("timed out waiting for macOS WKWebViewConfiguration on main thread: {err}");
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_webview_configuration(config: &objc2_web_kit::WKWebViewConfiguration) -> bool {
+    use objc2::{msg_send, sel};
+    use objc2_app_kit::NSWritingToolsBehavior;
+    use objc2_foundation::NSObjectProtocol;
+
+    let mut configured = false;
+    let preferences = unsafe { config.preferences() };
+    if disable_macos_60fps_rendering_cap(&preferences) {
+        configured = true;
+    }
+    if config.respondsToSelector(sel!(setWritingToolsBehavior:)) {
+        unsafe {
+            let _: () = msg_send![config, setWritingToolsBehavior: NSWritingToolsBehavior::None];
+        }
+        disable_macos_text_input_selection_updates(&preferences);
+        if let Some(wry_cls) = objc2::runtime::AnyClass::get(c"WryWebView") {
+            suppress_webview_class_writing_tools_affordance(wry_cls);
+        }
+        configured = true;
+    }
+    #[cfg(debug_assertions)]
     if std::env::var("OPENIDEA_DEV_DISALLOW_USER_FONTS").as_deref() == Ok("1") {
-        use objc2::{MainThreadMarker, msg_send, sel};
-        use objc2_foundation::NSObjectProtocol;
-        let config = unsafe {
-            objc2_web_kit::WKWebViewConfiguration::new(MainThreadMarker::new().expect("window creation on main thread"))
-        };
-        let preferences = unsafe { config.preferences() };
         if preferences.respondsToSelector(sel!(_setShouldAllowUserInstalledFonts:)) {
             unsafe {
                 let _: () = msg_send![&preferences, _setShouldAllowUserInstalledFonts: false];
             }
             let allowed: bool = unsafe { msg_send![&preferences, _shouldAllowUserInstalledFonts] };
             tracing::info!(allowed, "Development user-installed fonts override");
-            return builder.with_webview_configuration(config);
+            configured = true;
+        } else {
+            tracing::warn!("WKPreferences user-font development selector unavailable");
         }
-        tracing::warn!("WKPreferences user-font development selector unavailable");
     }
-    builder
+    configured
 }
 
-#[cfg(not(all(debug_assertions, target_os = "macos")))]
-fn dev_font_preferences(
-    builder: WebviewWindowBuilder<'_, tauri::Wry, AppHandle>,
-) -> WebviewWindowBuilder<'_, tauri::Wry, AppHandle> {
+/// Toggle a private WebKit preference feature by key. Checks `_features` / `_setEnabled:forFeature:`
+/// (macOS 13.3+ / Safari 16.4+) first and falls back to `_experimentalFeatures` /
+/// `_setEnabled:forExperimentalFeature:` for earlier ProMotion macOS versions (12.0–13.2).
+#[cfg(target_os = "macos")]
+fn set_macos_webkit_feature(
+    preferences: &objc2_web_kit::WKPreferences,
+    feature_key: &objc2_foundation::NSString,
+    enabled: bool,
+) -> bool {
+    use objc2::{ClassType, msg_send, rc::Retained, runtime::AnyObject, sel};
+    use objc2_foundation::{NSArray, NSObjectProtocol, NSString};
+    use objc2_web_kit::WKPreferences;
+
+    fn find_feature(features: &NSArray<AnyObject>, target: &NSString) -> Option<Retained<AnyObject>> {
+        for i in 0..features.count() {
+            let feature = features.objectAtIndex(i);
+            let has_key: bool = unsafe { msg_send![&*feature, respondsToSelector: sel!(key)] };
+            if !has_key {
+                continue;
+            }
+            let key: Option<Retained<NSString>> = unsafe { msg_send![&*feature, key] };
+            if key.as_deref() == Some(target) {
+                return Some(feature);
+            }
+        }
+        None
+    }
+
+    let cls = WKPreferences::class();
+    if preferences.respondsToSelector(sel!(_setEnabled:forFeature:)) {
+        let responds: bool = unsafe { msg_send![cls, respondsToSelector: sel!(_features)] };
+        if responds {
+            let features: Option<Retained<NSArray<AnyObject>>> = unsafe { msg_send![cls, _features] };
+            if let Some(features) = features
+                && let Some(feature) = find_feature(&features, feature_key)
+            {
+                unsafe {
+                    let _: () = msg_send![preferences, _setEnabled: enabled, forFeature: &*feature];
+                }
+                return true;
+            }
+        }
+    }
+    if preferences.respondsToSelector(sel!(_setEnabled:forExperimentalFeature:)) {
+        let responds: bool = unsafe { msg_send![cls, respondsToSelector: sel!(_experimentalFeatures)] };
+        if responds {
+            let features: Option<Retained<NSArray<AnyObject>>> = unsafe { msg_send![cls, _experimentalFeatures] };
+            if let Some(features) = features
+                && let Some(feature) = find_feature(&features, feature_key)
+            {
+                unsafe {
+                    let _: () = msg_send![preferences, _setEnabled: enabled, forExperimentalFeature: &*feature];
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Disable WebKit's default 60fps page rendering update cap (`PreferPageRenderingUpdatesNear60FPSEnabled`)
+/// so ProMotion and high-refresh displays run scrolling and viewport updates at 120Hz+.
+#[cfg(target_os = "macos")]
+fn disable_macos_60fps_rendering_cap(preferences: &objc2_web_kit::WKPreferences) -> bool {
+    set_macos_webkit_feature(
+        preferences,
+        objc2_foundation::ns_string!("PreferPageRenderingUpdatesNear60FPSEnabled"),
+        false,
+    )
+}
+
+/// Work around WebKit bug 327446 on macOS 27: `WebViewImpl::selectionDidChange` sends selection
+/// updates to `NSTextInputContext` whenever `TextInputClientSelectionUpdatesEnabled` is true
+/// without checking `writingToolsBehavior == None`, triggering the Siri selection affordance.
+/// Turning this embedder feature off keeps `inputContext()` active for editable content (IME
+/// composition, dictation) while skipping non-editable selection notifications.
+#[cfg(target_os = "macos")]
+fn disable_macos_text_input_selection_updates(preferences: &objc2_web_kit::WKPreferences) -> bool {
+    set_macos_webkit_feature(preferences, objc2_foundation::ns_string!("TextInputClientSelectionUpdatesEnabled"), false)
+}
+
+/// Work around WebKit bug 327446 on macOS 27: `-[WKWebView allowsWritingToolsAffordance]` ignores
+/// `writingToolsBehavior == None` and returns `YES` for any ranged or editable selection. Override
+/// `allowsWritingToolsAffordance` on the `WKWebView` subclass (`WryWebView`) so AppKit always
+/// suppresses the affordance even if `NSTextInputContext` queries the view directly.
+#[cfg(target_os = "macos")]
+fn suppress_window_writing_tools_affordance(window: &WebviewWindow) {
+    let _ = crate::macos::with_web_view(window, |webview| unsafe {
+        let ptr = webview.cast::<objc2::runtime::AnyObject>();
+        if !ptr.is_null() {
+            let cls = (*ptr).class();
+            suppress_webview_class_writing_tools_affordance(cls);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn suppress_webview_class_writing_tools_affordance(webview_cls: &objc2::runtime::AnyClass) -> bool {
+    use objc2::{
+        runtime::{AnyClass, AnyObject, Bool, Imp, Sel},
+        sel,
+    };
+
+    type AllowsAffordance = unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> Bool;
+    unsafe extern "C-unwind" fn disallow_writing_tools_affordance(_this: *mut AnyObject, _cmd: Sel) -> Bool {
+        Bool::NO
+    }
+
+    // Only patch subclasses of WKWebView (such as WryWebView), never WKWebView itself.
+    let Some(wk_cls) = AnyClass::get(c"WKWebView") else {
+        return false;
+    };
+    if std::ptr::eq(webview_cls, wk_cls) {
+        return false;
+    }
+    let Some(super_cls) = webview_cls.superclass() else {
+        return false;
+    };
+    let selector = sel!(allowsWritingToolsAffordance);
+    if !super_cls.responds_to(selector) {
+        return false;
+    }
+    unsafe {
+        let imp: Imp = std::mem::transmute(disallow_writing_tools_affordance as AllowsAffordance);
+        if webview_cls.instance_method(selector).is_some_and(|m| std::ptr::fn_addr_eq(m.implementation(), imp)) {
+            return true;
+        }
+        let cls = (webview_cls as *const AnyClass).cast_mut();
+        let added = objc2::ffi::class_addMethod(cls, selector, imp, c"B@:".as_ptr());
+        if !added.as_bool() {
+            objc2::ffi::class_replaceMethod(cls, selector, imp, c"B@:".as_ptr());
+        }
+    }
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_webview_configuration<'a>(
+    _app: &AppHandle,
+    builder: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
+) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
     builder
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_window_being_built_is_claimed_once_until_it_exists() {
+        let state = WindowsState::default();
+        let first = state.begin_creating("settings-main").expect("first request builds");
+        assert!(state.begin_creating("settings-main").is_none(), "a second request waits for the first");
+        assert!(state.begin_creating("settings-other").is_some(), "other windows are independent");
+        drop(first);
+        assert!(state.begin_creating("settings-main").is_some());
+    }
+
     use super::*;
 
     #[test]
@@ -2603,6 +2913,191 @@ mod tests {
             a.preferred_dark_theme = id.into();
             assert_eq!(frame_color(&a, false), color);
             assert_eq!(frame_color(&a, true), color);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_webview_configuration_disables_writing_tools() {
+        use objc2::{ClassType, MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject, sel};
+        use objc2_app_kit::NSWritingToolsBehavior;
+        use objc2_foundation::{NSArray, NSObjectProtocol, NSString, ns_string};
+        use objc2_web_kit::WKPreferences;
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let config = unsafe { objc2_web_kit::WKWebViewConfiguration::new(mtm) };
+        let configured = configure_macos_webview_configuration(&config);
+        if config.respondsToSelector(sel!(writingToolsBehavior)) {
+            assert!(configured);
+            let behavior: NSWritingToolsBehavior = unsafe { msg_send![&config, writingToolsBehavior] };
+            assert_eq!(behavior, NSWritingToolsBehavior::None);
+
+            // If WebKit exposes the `TextInputClientSelectionUpdatesEnabled` embedder feature
+            // (macOS 27+), `configure_macos_webview_configuration` must turn it off.
+            let preferences = unsafe { config.preferences() };
+            let cls = WKPreferences::class();
+            let has_features: bool = unsafe { msg_send![cls, respondsToSelector: sel!(_features)] };
+            if has_features && preferences.respondsToSelector(sel!(_isEnabledForFeature:)) {
+                let features: Option<Retained<NSArray<AnyObject>>> = unsafe { msg_send![cls, _features] };
+                let target = ns_string!("TextInputClientSelectionUpdatesEnabled");
+                if let Some(features) = features {
+                    for i in 0..features.count() {
+                        let feature = features.objectAtIndex(i);
+                        let has_key: bool = unsafe { msg_send![&*feature, respondsToSelector: sel!(key)] };
+                        if !has_key {
+                            continue;
+                        }
+                        let key: Option<Retained<NSString>> = unsafe { msg_send![&*feature, key] };
+                        if key.as_deref() == Some(target) {
+                            let enabled: bool = unsafe { msg_send![&preferences, _isEnabledForFeature: &*feature] };
+                            assert!(!enabled, "TextInputClientSelectionUpdatesEnabled must be disabled");
+                        }
+                    }
+                }
+            }
+
+            // If `WKWebView` implements `allowsWritingToolsAffordance`, overriding a `WKWebView`
+            // subclass (`WryWebView`) must replace `allowsWritingToolsAffordance` with `NO` while
+            // leaving `WKWebView` itself untouched.
+            if let Some(wk_cls) = objc2::runtime::AnyClass::get(c"WKWebView")
+                && wk_cls.responds_to(sel!(allowsWritingToolsAffordance))
+            {
+                assert!(
+                    !suppress_webview_class_writing_tools_affordance(wk_cls),
+                    "base WKWebView class must not be modified directly"
+                );
+                let sub_cls = objc2::runtime::ClassBuilder::new(c"OpenIdeaTestWebView", wk_cls)
+                    .map(|b| b.register())
+                    .unwrap_or_else(|| {
+                        objc2::runtime::AnyClass::get(c"OpenIdeaTestWebView").expect("OpenIdeaTestWebView should exist")
+                    });
+                assert!(suppress_webview_class_writing_tools_affordance(sub_cls));
+                assert!(suppress_webview_class_writing_tools_affordance(sub_cls));
+                let method = sub_cls
+                    .instance_method(sel!(allowsWritingToolsAffordance))
+                    .expect("subclass should resolve allowsWritingToolsAffordance");
+                let super_method = wk_cls
+                    .instance_method(sel!(allowsWritingToolsAffordance))
+                    .expect("WKWebView should resolve allowsWritingToolsAffordance");
+                assert!(
+                    !std::ptr::fn_addr_eq(method.implementation(), super_method.implementation()),
+                    "subclass must override WKWebView's allowsWritingToolsAffordance"
+                );
+                type AllowsAffordance =
+                    unsafe extern "C-unwind" fn(*const AnyObject, objc2::runtime::Sel) -> objc2::runtime::Bool;
+                let imp: AllowsAffordance = unsafe { std::mem::transmute(method.implementation()) };
+                let allowed = unsafe { imp(std::ptr::null(), sel!(allowsWritingToolsAffordance)) };
+                assert!(!allowed.as_bool());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_webview_configuration_disables_60fps_rendering_cap() {
+        use objc2::{ClassType, MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject, sel};
+        use objc2_foundation::{NSArray, NSObjectProtocol, NSString, ns_string};
+        use objc2_web_kit::WKPreferences;
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let config = unsafe { objc2_web_kit::WKWebViewConfiguration::new(mtm) };
+        let configured = configure_macos_webview_configuration(&config);
+        let preferences = unsafe { config.preferences() };
+        let cls = WKPreferences::class();
+        let target = ns_string!("PreferPageRenderingUpdatesNear60FPSEnabled");
+
+        let find_key = |features: &NSArray<AnyObject>| -> Option<Retained<AnyObject>> {
+            for i in 0..features.count() {
+                let feature = features.objectAtIndex(i);
+                let has_key: bool = unsafe { msg_send![&*feature, respondsToSelector: sel!(key)] };
+                if !has_key {
+                    continue;
+                }
+                let key: Option<Retained<NSString>> = unsafe { msg_send![&*feature, key] };
+                if key.as_deref() == Some(target) {
+                    return Some(feature);
+                }
+            }
+            None
+        };
+
+        let has_features: bool = unsafe { msg_send![cls, respondsToSelector: sel!(_features)] };
+        if has_features && preferences.respondsToSelector(sel!(_isEnabledForFeature:)) {
+            let features: Option<Retained<NSArray<AnyObject>>> = unsafe { msg_send![cls, _features] };
+            if let Some(features) = features
+                && let Some(feature) = find_key(&features)
+            {
+                assert!(configured);
+                let enabled: bool = unsafe { msg_send![&preferences, _isEnabledForFeature: &*feature] };
+                assert!(!enabled, "PreferPageRenderingUpdatesNear60FPSEnabled must be disabled");
+                return;
+            }
+        }
+
+        let has_experimental: bool = unsafe { msg_send![cls, respondsToSelector: sel!(_experimentalFeatures)] };
+        if has_experimental && preferences.respondsToSelector(sel!(_isEnabledForExperimentalFeature:)) {
+            let features: Option<Retained<NSArray<AnyObject>>> = unsafe { msg_send![cls, _experimentalFeatures] };
+            if let Some(features) = features
+                && let Some(feature) = find_key(&features)
+            {
+                assert!(configured);
+                let enabled: bool = unsafe { msg_send![&preferences, _isEnabledForExperimentalFeature: &*feature] };
+                assert!(!enabled, "PreferPageRenderingUpdatesNear60FPSEnabled must be disabled");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_webview_configuration_handles_non_main_thread() {
+        use objc2::MainThreadMarker;
+
+        // Off-thread scheduling failure falls back to None instead of panicking.
+        let result = std::thread::spawn(|| {
+            assert!(MainThreadMarker::new().is_none());
+            build_macos_webview_configuration_with(|_| Err(tauri::Error::FailedToReceiveMessage)).is_none()
+        })
+        .join()
+        .expect("worker thread must not panic");
+        assert!(result);
+
+        // Off-thread callback without a main-thread marker falls back to None instead of panicking.
+        let result = std::thread::spawn(|| {
+            assert!(MainThreadMarker::new().is_none());
+            build_macos_webview_configuration_with(|f| {
+                f();
+                Ok(())
+            })
+            .is_none()
+        })
+        .join()
+        .expect("worker thread must not panic");
+        assert!(result);
+
+        // When a main thread is available (e.g. nextest or --test-threads=1), dispatching from a
+        // worker thread constructs and configures WKWebViewConfiguration on the main thread.
+        if let Some(mtm) = MainThreadMarker::new() {
+            let probe = unsafe { objc2_web_kit::WKWebViewConfiguration::new(mtm) };
+            let expects_config = configure_macos_webview_configuration(&probe);
+
+            let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(1);
+            let worker = std::thread::spawn(move || {
+                assert!(MainThreadMarker::new().is_none());
+                build_macos_webview_configuration_with(move |f| {
+                    work_tx.send(f).map_err(|_| tauri::Error::FailedToReceiveMessage)
+                })
+                .is_some()
+            });
+            let work = work_rx.recv().expect("worker should schedule onto main thread");
+            work();
+            let got_config = worker.join().expect("worker thread must not panic");
+            if expects_config {
+                assert!(got_config);
+            }
         }
     }
 
@@ -3178,6 +3673,10 @@ mod tests {
         assert_eq!(auxiliary("diff-project-2-3"), Some((AuxKind::Diff, "project-2")));
         assert_eq!(auxiliary("editor-project-2-3"), Some((AuxKind::Editor, "project-2")));
         assert_eq!(auxiliary("deployment-project-2"), Some((AuxKind::Deployment, "project-2")));
+        assert_eq!(auxiliary("new-project-project-2"), Some((AuxKind::NewProject, "project-2")));
+        assert_eq!(auxiliary("new-project-main"), Some((AuxKind::NewProject, "main")));
+        assert_eq!(auxiliary("clone-project-2"), Some((AuxKind::Clone, "project-2")));
+        assert_eq!(auxiliary("connect-main"), Some((AuxKind::Connect, "main")));
         for label in ["main", "project-1", "comparison-main", "comparison-main-x", "settings-", "settingsmain"] {
             assert_eq!(auxiliary(label), None, "{label}");
         }
@@ -3207,6 +3706,9 @@ mod tests {
             ("settings-main", "app.checkForUpdates", Parent { label: "main", raise: true }),
             ("settings-project-2", "file.newFile", Parent { label: "project-2", raise: true }),
             ("settings-main", "editor.closeTab", Parent { label: "main", raise: true }),
+            ("new-project-main", "file.newFile", Parent { label: "main", raise: true }),
+            ("clone-main", "vcs.clone", Parent { label: "main", raise: true }),
+            ("new-project-project-2", "editor.closeTab", Parent { label: "project-2", raise: true }),
             ("settings-main", "file.settings", Parent { label: "main", raise: false }),
             ("settings-main", "app.quit", Parent { label: "main", raise: false }),
             ("comparison-main-0", "app.quit", Parent { label: "main", raise: false }),
@@ -3276,6 +3778,9 @@ mod tests {
             "comparison-project-2-0",
             "diff-main-9",
             "deployment-main",
+            "new-project-main",
+            "clone-main",
+            "connect-main",
         ] {
             assert!(!keeps_window_state(label), "{label} must not use physical window-state");
         }

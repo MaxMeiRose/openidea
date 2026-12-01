@@ -14,6 +14,7 @@ import {
   Menu,
   Popup,
   SelectListbox,
+  showContextMenu,
   badgeKind,
   fileIconName,
   revealHorizontally,
@@ -30,9 +31,11 @@ import {
   untitledTitle,
 } from "@/platform/virtualDocs";
 import { editorController, isTextInput, useEditorStatus, useGotoLine, useTabs } from "../controller";
+import { useBreadcrumbOverrides } from "../breadcrumbs";
 import { languageInfo } from "../cm/languages";
 import { useDocMeta, useOutline, type DocMeta } from "../model/document";
 import { symbolChain } from "./outline";
+import { siblingSegment } from "./navBar";
 import { NavChildrenPopup } from "./NavBarPopup";
 import type { NavSegment } from "./navBar";
 import styles from "./EditorArea.module.css";
@@ -166,9 +169,15 @@ function updateBreadcrumbEdges(row: HTMLDivElement) {
 function BreadcrumbStrip({
   trail,
   activateOnDown = false,
+  onActivateAltDown,
   children,
   ...props
-}: ComponentPropsWithoutRef<"nav"> & { trail: string; activateOnDown?: boolean }) {
+}: ComponentPropsWithoutRef<"nav"> & {
+  trail: string;
+  activateOnDown?: boolean;
+  /** Alt+Down on a focused crumb opens its chooser (the crumb's element is passed). */
+  onActivateAltDown?: (crumb: HTMLElement) => void;
+}) {
   const strip = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const row = strip.current;
@@ -189,10 +198,16 @@ function BreadcrumbStrip({
     <nav
       {...props}
       onKeyDown={(e) => {
-        if (e.altKey || e.ctrlKey || e.metaKey) return;
         const buttons = [...(strip.current?.querySelectorAll("button") ?? [])];
         const index = buttons.indexOf(e.target as HTMLButtonElement);
         if (index < 0) return;
+        if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowDown" && onActivateAltDown) {
+          e.preventDefault();
+          e.stopPropagation();
+          onActivateAltDown?.(buttons[index]!);
+          return;
+        }
+        if (e.altKey || e.ctrlKey || e.metaKey) return;
         let next: number;
         if (e.key === "ArrowLeft") next = Math.max(0, index - 1);
         else if (e.key === "ArrowRight") next = Math.min(buttons.length - 1, index + 1);
@@ -351,50 +366,75 @@ export function CodeBreadcrumbs({
   position: "top" | "bottom";
 }) {
   const { breadcrumbs: prefs, fallbackFont } = useEditorPrefs();
+  const forced = useBreadcrumbOverrides((s) => s[tabId]);
   const editorSettings = useProject((s) => s.settings?.editor);
   const language = useDocMeta((s) => s[path]?.language);
   const outline = useOutline((s) => s[path]);
+  const [popup, setPopup] = useState<{ nav: NavSegment; anchor: HTMLElement } | null>(null);
   let chain = useCaretSymbols(path, outline);
   if (!chain) {
     // Not the active editor (another split): its own caret, as of this render.
     const caret = editorController().slots.get(tabId)?.caret();
     chain = outline ? symbolChain(outline, caret?.line ?? 0, caret?.col ?? 0) : NO_SYMBOLS;
   }
-  if (
-    !prefs.show ||
-    prefs.placement !== position ||
-    (language && prefs.disabledLanguages.includes(language)) ||
-    !chain.length
-  )
-    return null;
+  const shown = forced ?? (prefs.show && (!language || !prefs.disabledLanguages.includes(language)));
+  if (!shown || prefs.placement !== position || !chain.length) return null;
   const family = editorSettings?.fontFamily;
   const fontFamily =
     (family && family !== BUNDLED_MONO_FAMILY) || fallbackFont.trim()
       ? monoFontFamily(family, fallbackFont, "var(--font-mono)")
       : undefined;
   const fontSize = editorSettings?.fontSize ?? undefined;
+  const navigate = (item: OutlineItem) =>
+    void editorController().openFile(path, {
+      selection: { line: item.selection_range.start.line, col: item.selection_range.start.col },
+    });
+  // IDEA's breadcrumb chooser lives off the click: right-click or Alt+Down on a
+  // crumb lists its siblings (Navigation Bar only).
+  const chooseSiblings = (i: number, anchor: HTMLElement) => {
+    if (!outline) return;
+    setPopup({ nav: siblingSegment(path, chain, i), anchor });
+  };
+  const crumbMenu = (
+    i: number,
+    crumb: HTMLElement,
+    e: { clientX: number; clientY: number; preventDefault: () => void },
+  ) => {
+    e.preventDefault();
+    if (outline)
+      showContextMenu(e, [{ id: "chooseSymbol", label: "Choose Symbol…", run: () => chooseSiblings(i, crumb) }]);
+  };
   return (
     <BreadcrumbStrip
       trail={JSON.stringify([path, fontFamily, fontSize, ...chain.map((item) => item.name)])}
       style={{ fontFamily, fontSize }}
       className={clsx(styles.codeCrumbs, position === "top" ? styles.codeCrumbsTop : styles.codeCrumbsBottom)}
       aria-label={tx("Code breadcrumbs")}
+      onActivateAltDown={(crumb) => chooseSiblings(Number(crumb.dataset.crumbIndex), crumb)}
     >
       {chain.map((item, i) => (
         <BarButton
           key={`${item.name}:${item.detail ?? ""}:${item.selection_range.start.line}:${item.selection_range.start.col}`}
+          data-crumb-index={i}
           className={styles.crumbButton}
           tooltip={item.detail ?? item.name}
           aria-current={i === chain.length - 1 ? "location" : undefined}
-          onClick={() =>
-            void editorController().openFile(path, {
-              selection: { line: item.selection_range.start.line, col: item.selection_range.start.col },
-            })
-          }
+          onClick={() => navigate(item)}
+          onContextMenu={(e) => crumbMenu(i, e.currentTarget, e)}
         >
           <span className={styles.crumbLabel}>{item.name}</span>
         </BarButton>
       ))}
+      {popup && (
+        <NavChildrenPopup
+          key={`${popup.nav.kind}:${popup.nav.path}:${popup.nav.label}`}
+          segment={popup.nav}
+          anchor={popup.anchor}
+          openAbove={position === "bottom"}
+          label={tx("Choose a symbol")}
+          onClose={() => setPopup(null)}
+        />
+      )}
     </BreadcrumbStrip>
   );
 }
@@ -491,12 +531,20 @@ function EncodingPicker({ meta }: { meta: DocMeta }) {
     setTarget(null);
     const model = editorController().manager.get(meta.path);
     if (!model || !(reload ? canReload : canConvert)) return;
-    void editorController()
-      .manager.backend.setEncoding(meta.doc, encoding, reload)
+    const { backend } = editorController().manager;
+    void backend
+      .setEncoding(meta.doc, encoding, reload)
       .then((enc) => {
         model.setMeta({ encoding: enc.encoding, hasBom: enc.hasBom, ...(reload ? {} : { dirty: true }) });
         // Reopening the tab must fetch the re-decoded contents, not the old cache.
         if (reload && isVirtualUri(meta.path)) invalidateVirtualDocument(meta.path);
+        backend.rememberEncoding?.(meta.doc).catch((e: unknown) =>
+          notifications().notify({
+            level: "warning",
+            title: tx("The encoding was not saved to the project settings"),
+            body: e instanceof Error ? e.message : String(e),
+          }),
+        );
       })
       .catch((e: unknown) =>
         notifications().notify({

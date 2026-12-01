@@ -13,6 +13,7 @@ import type {
   AgentEvent,
   AgentImage,
   AgentLimit,
+  AgentMemoryOverrides,
   AgentModelCatalog,
   AgentPrompt,
   AgentProvider,
@@ -29,7 +30,7 @@ import { clearAgentTaskFontZoom, resetAllAgentFontZoom } from "./fontZoom";
 import { clearDismissedAssets } from "./sessionAssetsModel";
 import { useSkillsCatalog, useSkillsCatalogSync } from "./skillsModel";
 import { basename, useProject } from "@/platform/project";
-import { projectLocation } from "@/platform/remote";
+import { isRemoteWindow, projectLocation } from "@/platform/remote";
 import { defaultTaskProject } from "./project";
 import { call, commands, isTauri, nextRequestId } from "@/platform/ipc";
 import { editorService, notifications, notifyTabTitlesChanged, toolWindowService } from "@/workbench/contributions";
@@ -41,7 +42,6 @@ import {
   shellCommand,
   cursorModelDefaults,
   hasMention,
-  fenced,
   isMentioned,
   emptyDraft,
   mentionOf,
@@ -56,8 +56,15 @@ import {
 import { withQuote } from "./conversation";
 import {
   EMPTY_ORGANIZE,
+  PINNED_SECTION,
+  canReorderTask,
+  compactOrder,
+  customSection,
   loadOrganize,
   pruneOrganize,
+  removeFromOrder,
+  reorderGroupsInOrganize,
+  reorderTaskInOrganize,
   saveOrganize,
   type OrganizeGroup,
   type TaskOrganize,
@@ -71,6 +78,8 @@ import {
   appendEntry,
   entriesKey,
   isBusy,
+  isInterrupted,
+  isWaitingForNetwork,
   sessionKey,
   upsertEntry,
 } from "./model";
@@ -92,6 +101,8 @@ export interface Draft {
   mcpOverrides?: Record<string, boolean>;
   /** Per-session skill modes (`skill name` -> mode) for the next task. */
   skillOverrides?: Record<string, AgentSkillMode>;
+  /** Per-session memory overrides for the next task. */
+  memoryOverrides?: AgentMemoryOverrides;
 }
 
 /** Composer key of the New Task page; sessions use their task id. */
@@ -401,12 +412,15 @@ const visible = new Map<string, number>();
 const windowFocused = () => document.visibilityState !== "hidden" && document.hasFocus();
 const viewing = (task: string) => (visible.has(task) && windowFocused()) || taskWindowFocused(task);
 
-function setUnread(task: string, value: boolean) {
+function setUnread(task: string, value: boolean, syncBackend = true) {
   const s = useAgents.getState();
   if (s.unread.has(task) === value) return;
   const unread = new Set(s.unread);
   if (value) unread.add(task);
-  else unread.delete(task);
+  else {
+    unread.delete(task);
+    if (syncBackend && isTauri()) void commands.agentMarkRead?.(task)?.catch(() => {});
+  }
   useAgents.setState({ unread });
 }
 
@@ -602,10 +616,21 @@ export async function connect(): Promise<void> {
   }
   if (gen !== generation) return;
   const organizeRoot = projectLocation(useProject.getState().project?.root);
+  const initialUnread = new Set<string>();
+  for (const t of tasks) {
+    if (t.unread && t.status !== "archived") {
+      if (viewing(t.id)) {
+        if (isTauri()) void commands.agentMarkRead?.(t.id)?.catch(() => {});
+      } else {
+        initialUnread.add(t.id);
+      }
+    }
+  }
   useAgents.setState({
     loaded: true,
     error: null,
     tasks: new Map(tasks.map((t) => [t.id, t])),
+    unread: initialUnread,
     entries: new Map(),
     entryLoads: new Map(),
     changes: new Map(),
@@ -616,6 +641,13 @@ export async function connect(): Promise<void> {
     organize: pruneOrganize(loadOrganize(organizeRoot), tasks),
   });
   notifyTabTitlesChanged();
+  if (
+    !auxiliaryWindow() &&
+    useProject.getState().project?.trusted !== false &&
+    typeof (commands as Partial<typeof commands>).agentReconcileInterrupted === "function"
+  ) {
+    void reconcileInterruptedOnConnect(gen, organizeRoot);
+  }
   // Restored tabs of tasks deleted meanwhile close, like editors of deleted files.
   const editors = editorService();
   const tabs = editors.openTabs?.() ?? [];
@@ -827,9 +859,18 @@ function onEvent(e: AgentEvent) {
     case "task": {
       const prev = s.tasks.get(e.task.id);
       useAgents.setState({ tasks: new Map(s.tasks).set(e.task.id, e.task) });
-      if (prev && (prev.title !== e.task.title || prev.status !== e.task.status)) notifyTabTitlesChanged();
+      if (
+        prev &&
+        (prev.title !== e.task.title ||
+          prev.status !== e.task.status ||
+          isInterrupted(prev) !== isInterrupted(e.task) ||
+          isWaitingForNetwork(prev) !== isWaitingForNetwork(e.task))
+      )
+        notifyTabTitlesChanged();
+      if (e.task.unread && !prev?.unread) markUnread(e.task.id);
+      else if (prev?.unread && !e.task.unread && isBusy(e.task.status)) setUnread(e.task.id, false, false);
       if (e.task.status === "archived") {
-        setUnread(e.task.id, false);
+        setUnread(e.task.id, false, false);
         if (prev?.status !== "archived" && !isTaskOpenInUi(e.task.id)) dropTaskCache(e.task.id);
       }
       if (prev?.status !== e.task.status && !isBusy(e.task.status) && e.task.status !== "archived") {
@@ -1192,7 +1233,8 @@ export function useAgentCommands(
   return extra.length > 0 ? [...filtered, ...extra] : filtered;
 }
 
-export function openTask(task: string) {
+/** Opens the task's session; `focus: false` opens it in the editor without taking focus (a click in the task list). */
+export function openTask(task: string, options: { focus?: boolean } = {}) {
   if (routeToWindow(task)) return;
   forgetClosed(task);
   if (useAgents.getState().sessionLocation === "toolWindow") {
@@ -1200,13 +1242,13 @@ export function openTask(task: string) {
     return;
   }
   useAgents.setState({ lastTask: task, homeOpen: false, lastComposer: task });
-  openTaskInEditor(task);
+  openTaskInEditor(task, options.focus ?? true);
 }
 
-function openTaskInEditor(task: string) {
+function openTaskInEditor(task: string, focus = true) {
   // The title rides along so a restored tab has it before the tasks load.
   const title = useAgents.getState().tasks.get(task)?.title;
-  void editorService().openInput({ kind: SESSION_KIND, key: sessionKey(task), data: { task, title } }, { focus: true });
+  void editorService().openInput({ kind: SESSION_KIND, key: sessionKey(task), data: { task, title } }, { focus });
 }
 
 function showDockedTask(task: string) {
@@ -1377,9 +1419,16 @@ export async function startTask(
     )
   )
     return;
-  const config = options.flatMap((o) =>
-    o.current !== null && o.values.some((v) => v.value === o.current) ? [{ id: o.id, value: o.current }] : [],
-  );
+  const model = options.find((o) => o.category === "model")?.current;
+  const defaults = providerDefaults(draft.provider);
+  const config = options.flatMap((o) => {
+    // An untouched Codex tier inherits the runtime's default; explicit Off must still be sent.
+    const value =
+      o.id === "service_tier"
+        ? ((model ? draft.thoughtLevels?.[model]?.[o.id] : undefined) ?? defaults[o.id] ?? null)
+        : o.current;
+    return value !== null && o.values.some((v) => v.value === value) ? [{ id: o.id, value }] : [];
+  });
   try {
     const task = await call(
       commands.agentCreate({
@@ -1391,6 +1440,7 @@ export async function startTask(
         base: isolation === "worktree" ? draft.base : null,
         mcpOverrides: draft.mcpOverrides ?? {},
         skillOverrides: draft.skillOverrides ?? {},
+        memoryOverrides: draft.memoryOverrides ?? null,
         // A `!` command runs in the new task before the agent hears anything.
         idle: command !== null,
       }),
@@ -1447,10 +1497,8 @@ function markImporting(keys: readonly string[], on: boolean) {
   });
 }
 
-async function importOne(provider: string, sessionId: string, open: boolean) {
-  const started = generation;
-  const task = await call(commands.agentImportSession(provider, sessionId));
-  if (generation !== started) return task;
+/** Records the task an external session became and opens it when asked; shared by import and fork. */
+function adoptSessionTask(provider: string, sessionId: string, task: AgentTask, open: boolean) {
   useAgents.setState((s) => ({
     tasks: s.tasks.has(task.id) ? s.tasks : new Map(s.tasks).set(task.id, task),
     external: s.external.filter((e) => !(e.provider === provider && e.sessionId === sessionId)),
@@ -1459,26 +1507,52 @@ async function importOne(provider: string, sessionId: string, open: boolean) {
   return task;
 }
 
-/** Imports an external session as a task and opens it: its first turn loads it (#312). */
-export async function importExternalSession(provider: string, sessionId: string) {
+async function importOne(provider: string, sessionId: string, open: boolean) {
+  const started = generation;
+  const task = await call(commands.agentImportSession(provider, sessionId));
+  if (generation !== started) return task;
+  return adoptSessionTask(provider, sessionId, task, open);
+}
+
+async function forkOne(provider: string, sessionId: string, cwd: string, open: boolean) {
+  const started = generation;
+  const task = await call(commands.agentForkSession(provider, sessionId, cwd));
+  if (generation !== started) return task;
+  return adoptSessionTask(provider, sessionId, task, open);
+}
+
+/** Guards a single external-session operation against a concurrent one on the same session. */
+async function runExternalOne(provider: string, sessionId: string, run: () => Promise<AgentTask>) {
   const key = externalKey(provider, sessionId);
   if (useAgents.getState().importing.has(key)) throw new Error(tx("Already importing"));
   markImporting([key], true);
   try {
-    return await importOne(provider, sessionId, true);
+    return await run();
   } finally {
     markImporting([key], false);
   }
 }
 
+/** Imports an external session as a task and opens it: its first turn loads it (#312). */
+export async function importExternalSession(provider: string, sessionId: string) {
+  return runExternalOne(provider, sessionId, () => importOne(provider, sessionId, true));
+}
+
+/** Forks a recorded session into a new task and opens it: its first turn continues the recording. */
+export async function forkExternalSession(provider: string, sessionId: string, cwd: string) {
+  return runExternalOne(provider, sessionId, () => forkOne(provider, sessionId, cwd, true));
+}
+
 /**
- * Imports sessions one after another, all marked pending from the start; only a single one opens.
- * Sessions already being imported are skipped. Failures don't stop the rest and are reported
- * together at the end. A project switch ends the batch; an abort ends it after the import in
- * flight and frees the sessions it didn't reach.
+ * Runs external-session operations one after another, all marked pending from the start; only a
+ * single one opens. Sessions already pending are skipped. Failures don't stop the rest and are
+ * reported together at the end. A project switch ends the batch; an abort ends it after the
+ * operation in flight and frees the sessions it didn't reach. Shared by import and fork.
  */
-export async function importExternalSessions(
-  sessions: readonly { provider: string; sessionId: string; title: string }[],
+async function runExternalBatch<T extends { provider: string; sessionId: string; title: string }>(
+  sessions: readonly T[],
+  runOne: (session: T, open: boolean) => Promise<unknown>,
+  failed: { one: string; many: string },
   onProgress?: (done: number) => void,
   signal?: AbortSignal,
 ) {
@@ -1496,8 +1570,8 @@ export async function importExternalSessions(
       break;
     }
     try {
-      // oxlint-disable-next-line no-await-in-loop -- imports are documented sequential: abort, generation and progress are checked between sessions
-      await importOne(s.provider, s.sessionId, batch.length === 1);
+      // oxlint-disable-next-line no-await-in-loop -- operations are documented sequential: abort, generation and progress are checked between sessions
+      await runOne(s, batch.length === 1);
     } catch (e) {
       failures.push(`${s.title}: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
@@ -1507,9 +1581,37 @@ export async function importExternalSessions(
   }
   if (generation !== started || !failures.length) return;
   // Not awaited, so the caller's dialog closes instead of waiting behind the message.
-  const title =
-    failures.length === 1 ? tx("A session could not be imported") : tx("Some sessions could not be imported");
-  void showError(title, failures.join("\n"));
+  void showError(failures.length === 1 ? failed.one : failed.many, failures.join("\n"));
+}
+
+/** Imports sessions one after another; the batch rules are {@link runExternalBatch}'s. */
+export async function importExternalSessions(
+  sessions: readonly { provider: string; sessionId: string; title: string }[],
+  onProgress?: (done: number) => void,
+  signal?: AbortSignal,
+) {
+  await runExternalBatch(
+    sessions,
+    (s, open) => importOne(s.provider, s.sessionId, open),
+    { one: tx("A session could not be imported"), many: tx("Some sessions could not be imported") },
+    onProgress,
+    signal,
+  );
+}
+
+/** Forks sessions one after another; the batch rules are {@link runExternalBatch}'s. */
+export async function forkExternalSessions(
+  sessions: readonly { provider: string; sessionId: string; cwd: string; title: string }[],
+  onProgress?: (done: number) => void,
+  signal?: AbortSignal,
+) {
+  await runExternalBatch(
+    sessions,
+    (s, open) => forkOne(s.provider, s.sessionId, s.cwd, open),
+    { one: tx("A session could not be forked"), many: tx("Some sessions could not be forked") },
+    onProgress,
+    signal,
+  );
 }
 
 export function setIdeContext(on: boolean) {
@@ -1588,6 +1690,130 @@ async function execShell(task: string, command: string) {
 export async function stopTask(task: string): Promise<void> {
   for (const request of shellRuns.get(task) ?? []) void commands.cancelRequest(request);
   if (isBusy(useAgents.getState().tasks.get(task)?.status ?? "ready")) await cancelTask(task);
+}
+
+/** Resumes an interrupted task (or wakes a task waiting for network connectivity). */
+export async function resumeTask(task: string): Promise<void> {
+  setUnread(task, false, false);
+  await call(commands.agentResumeTask(task));
+}
+
+/** Resumes every interrupted task in the open project. */
+export async function resumeAllInterrupted(): Promise<string[]> {
+  return call(commands.agentResumeAllInterrupted());
+}
+
+/** Dismisses the interrupted notice on `task`, keeping its conversation in Ready. */
+export async function dismissInterruptedTask(task: string): Promise<void> {
+  setUnread(task, false, false);
+  await call(commands.agentDismissInterrupted(task));
+}
+
+/** Sets the per-session recovery / network retry window (`null` = default, `0` = off, `>0` = minutes). */
+export async function setTaskRecoveryWindow(task: string, minutes: number | null): Promise<void> {
+  await call(commands.agentSetRecoveryWindow(task, minutes));
+}
+
+/** Arms or clears the one-shot auto-resume flag on `tasks` before window close. */
+export async function setAutoResumeOnce(tasks: string[], enabled: boolean): Promise<void> {
+  const fn = (commands as Partial<typeof commands>).agentSetAutoResumeOnce;
+  if (!tasks.length || typeof fn !== "function") return;
+  await call(fn(tasks, enabled));
+}
+
+/** Active tasks in this project whose turn is currently in flight. */
+export function activeAgentTasks(): Array<{ id: string; title: string }> {
+  return [...useAgents.getState().tasks.values()]
+    .filter((t) => t.status !== "archived" && isBusy(t.status))
+    .map((t) => ({ id: t.id, title: t.title }));
+}
+
+const lastBackendInstanceByRoot = new Map<string, string>();
+
+/** Test helper to clear cached backend instance ids between test cases. */
+export function resetRecoveryState() {
+  lastBackendInstanceByRoot.clear();
+}
+
+async function reconcileInterruptedOnConnect(gen: number, organizeRoot: string | null) {
+  const report = await call(commands.agentReconcileInterrupted()).catch(() => null);
+  if (!report || gen !== generation) return;
+  const prevInstance = organizeRoot ? lastBackendInstanceByRoot.get(organizeRoot) : undefined;
+  const backendRestarted = prevInstance !== undefined && prevInstance !== report.instanceId;
+  if (organizeRoot) lastBackendInstanceByRoot.set(organizeRoot, report.instanceId);
+  if (!report.firstReconcile && !backendRestarted) return;
+
+  if (report.autoResumed.length > 0) {
+    const count = report.autoResumed.length;
+    notifications().notify({
+      key: "agent:recovery:resumed",
+      group: "tools",
+      level: "info",
+      title: count === 1 ? tx("Resuming 1 interrupted agent task") : tx`Resuming ${count} interrupted agent tasks`,
+      actions: [
+        { label: tx("View"), run: () => openTask(report.autoResumed[0]!) },
+        {
+          label: count === 1 ? tx("Stop") : tx("Stop All"),
+          run: () => {
+            for (const id of report.autoResumed) void stopTask(id).catch(() => {});
+          },
+        },
+      ],
+    });
+  }
+
+  if (report.interrupted.length > 0) {
+    const count = report.interrupted.length;
+    const remoteRestart = backendRestarted && isRemoteWindow();
+    const title = remoteRestart
+      ? count === 1
+        ? tx("Remote host restarted — 1 agent task was interrupted")
+        : tx`Remote host restarted — ${count} agent tasks were interrupted`
+      : count === 1
+        ? tx("1 agent task was interrupted")
+        : tx`${count} agent tasks were interrupted`;
+    notifications().notify({
+      key: "agent:recovery:interrupted",
+      group: "tools",
+      level: "info",
+      sticky: true,
+      title,
+      actions: [
+        {
+          label: count === 1 ? tx("Resume") : tx("Resume All"),
+          run: () => {
+            notifications().expire?.("agent:recovery:interrupted");
+            void resumeAllInterrupted().catch((e: unknown) =>
+              showError(tx("Couldn't resume agent tasks"), e instanceof Error ? e.message : String(e)),
+            );
+          },
+        },
+        {
+          label: tx("Review"),
+          run: () => {
+            notifications().expire?.("agent:recovery:interrupted");
+            openTask(report.interrupted[0]!);
+          },
+        },
+      ],
+    });
+  }
+}
+
+/** Wakes backend network probes immediately when the browser regains connectivity. */
+export function trackNetworkOnline(): () => void {
+  const onOnline = () => {
+    const fn = (commands as Partial<typeof commands>).agentPokeNetwork;
+    if (!isTauri() || typeof fn !== "function") return;
+    for (const t of useAgents.getState().tasks.values()) {
+      if (isWaitingForNetwork(t)) {
+        void fn().catch(() => {});
+        break;
+      }
+    }
+  };
+  window.addEventListener("online", onOnline);
+  return () => window.removeEventListener("online", onOnline);
 }
 
 /** Sends the session composer's message: queued while the agent works, or with `now` interrupting it. */
@@ -1758,6 +1984,11 @@ export function setDraftSkillOverrides(skillOverrides: Record<string, AgentSkill
   updateDraft({ skillOverrides });
 }
 
+export function setDraftMemoryOverrides(memoryOverrides: AgentMemoryOverrides) {
+  const isEmpty = memoryOverrides.autoMemory == null && Object.keys(memoryOverrides.entries ?? {}).length === 0;
+  updateDraft({ memoryOverrides: isEmpty ? undefined : memoryOverrides });
+}
+
 export async function setTaskMcpOverrides(task: string, overrides: Record<string, boolean>): Promise<void> {
   const prev = useAgents.getState().tasks.get(task);
   if (prev) {
@@ -1784,17 +2015,18 @@ export async function setTaskSkillOverrides(task: string, overrides: Record<stri
   }));
 }
 
-/** Attach a reviewed block without submitting, changing providers, or replacing draft attachments. */
-export function appendContextBlock({ text, info }: { text: string; info: string }) {
-  const selected = activeComposerKey();
-  const task = useAgents.getState().tasks.get(selected);
-  const key = task && task.status !== "archived" ? task.id : HOME;
-  const existing = composerDraft(key).text.trimEnd();
-  // End with a trailing newline so the composer caret lands after the fence and folds it into a card.
-  const block = `${fenced(text, info)}\n`;
-  updateComposer(key, { text: existing ? `${existing}\n\n${block}` : block });
-  if (key === HOME) openHome();
-  else openTask(key);
+export async function setTaskMemoryOverrides(task: string, overrides: AgentMemoryOverrides): Promise<void> {
+  const isEmpty = overrides.autoMemory == null && Object.keys(overrides.entries ?? {}).length === 0;
+  const prev = useAgents.getState().tasks.get(task);
+  if (prev) {
+    useAgents.setState((s) => ({
+      tasks: new Map(s.tasks).set(task, { ...prev, memoryOverrides: isEmpty ? null : overrides }),
+    }));
+  }
+  const updated = await call(commands.agentSetMemoryOverrides(task, overrides));
+  useAgents.setState((s) => ({
+    tasks: new Map(s.tasks).set(task, updated),
+  }));
 }
 
 /** The composer the user is looking at: the Agents surface on show, else the one typed in last. */
@@ -1925,10 +2157,15 @@ export const renameTask = (task: string, title: string) => call(commands.agentRe
 export const archiveTask = (task: string) => call(commands.agentArchive(task));
 export const deleteTask = (task: string, removeWorktree: boolean) => call(commands.agentDelete(task, removeWorktree));
 
+function withOrder(base: Omit<TaskOrganize, "order">, order: Record<string, string[]> | undefined): TaskOrganize {
+  return order ? { ...base, order } : base;
+}
+
 /** Applies `change` to the saved arrange state of the project the tasks belong to. */
 function changeOrganize(change: (organize: TaskOrganize) => TaskOrganize) {
   const s = useAgents.getState();
   const organize = change(s.organize);
+  if (organize === s.organize) return;
   useAgents.setState({ organize });
   saveOrganize(s.organizeRoot, organize);
 }
@@ -1941,7 +2178,8 @@ export function pinTasks(tasks: readonly string[], pinned: boolean) {
       if (pinned) next.add(task);
       else next.delete(task);
     }
-    return { ...organize, pinned: [...next] };
+    const order = pinned ? organize.order : removeFromOrder(organize.order, [PINNED_SECTION], new Set(tasks));
+    return withOrder({ groups: organize.groups, groupOf: organize.groupOf, pinned: [...next] }, order);
   });
 }
 
@@ -1973,22 +2211,97 @@ export function renameTaskGroup(group: string, name: string) {
 
 /** Removes a group; its tasks go back to the status groups. */
 export function deleteTaskGroup(group: string) {
-  changeOrganize((organize) => ({
-    ...organize,
-    groups: organize.groups.filter((g) => g.id !== group),
-    groupOf: Object.fromEntries(Object.entries(organize.groupOf).filter(([, g]) => g !== group)),
-  }));
+  changeOrganize((organize) => {
+    const section = customSection(group);
+    let order = organize.order;
+    if (order && section in order) {
+      const rest = { ...order };
+      delete rest[section];
+      order = compactOrder(rest);
+    }
+    return withOrder(
+      {
+        groups: organize.groups.filter((g) => g.id !== group),
+        groupOf: Object.fromEntries(Object.entries(organize.groupOf).filter(([, g]) => g !== group)),
+        pinned: organize.pinned,
+      },
+      order,
+    );
+  });
 }
 
 /** Moves the tasks into `group`, out of the pinned section; `null` puts them back among the status groups. */
 export function moveTasksToGroup(tasks: readonly string[], group: string | null) {
   changeOrganize((organize) => {
     const groupOf = { ...organize.groupOf };
+    const leftSections = new Set<string>();
     for (const task of tasks) {
+      const prev = organize.groupOf[task];
+      if (prev && prev !== group) leftSections.add(customSection(prev));
       if (group) groupOf[task] = group;
       else delete groupOf[task];
     }
+    if (group) leftSections.add(PINNED_SECTION);
     const moved = new Set(tasks);
-    return { ...organize, groupOf, pinned: group ? organize.pinned.filter((id) => !moved.has(id)) : organize.pinned };
+    const order = removeFromOrder(organize.order, leftSections, moved);
+    return withOrder(
+      {
+        groups: organize.groups,
+        groupOf,
+        pinned: group ? organize.pinned.filter((id) => !moved.has(id)) : organize.pinned,
+      },
+      order,
+    );
   });
+}
+
+/** Returns tasks to their status group (unpinned and out of any custom group). */
+export function moveTasksToStatusGroup(tasks: readonly string[]) {
+  changeOrganize((organize) => {
+    const moved = new Set(tasks);
+    const groupOf = { ...organize.groupOf };
+    const leftSections = new Set<string>([PINNED_SECTION]);
+    for (const task of tasks) {
+      const prev = organize.groupOf[task];
+      if (prev) leftSections.add(customSection(prev));
+      delete groupOf[task];
+    }
+    const order = removeFromOrder(organize.order, leftSections, moved);
+    return withOrder(
+      {
+        groups: organize.groups,
+        groupOf,
+        pinned: organize.pinned.filter((id) => !moved.has(id)),
+      },
+      order,
+    );
+  });
+}
+
+/**
+ * Places `sourceIds` (in list order) before or after `targetId`, keeping their relative order.
+ * Tasks that can't go beside the target (another status than its status group) stay where they are.
+ */
+export function reorderTasks(sourceIds: readonly string[], targetId: string, position: "before" | "after") {
+  const tasks = [...useAgents.getState().tasks.values()];
+  changeOrganize((organize) => {
+    let next = organize;
+    // Before: each goes right before the target. After: each goes after the one placed last.
+    let anchor = targetId;
+    const byId = new Map(tasks.map((t) => [t.id, t]));
+    for (const id of sourceIds) {
+      if (id === targetId) continue;
+      const source = byId.get(id);
+      const target = byId.get(anchor);
+      if (!source || !target || !canReorderTask(source, target, next)) continue;
+      next = reorderTaskInOrganize(next, tasks, id, anchor, position);
+      if (position === "after") anchor = id;
+    }
+    return next;
+  });
+}
+
+/** Reorders a custom group before or after another custom group. */
+export function reorderTaskGroup(sourceId: string, targetId: string, position: "before" | "after") {
+  changeOrganize((organize) => reorderGroupsInOrganize(organize, sourceId, targetId, position));
 }

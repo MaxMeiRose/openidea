@@ -1,7 +1,4 @@
 //! Debounced application activation, shared by every project window.
-#[cfg(not(any(target_os = "macos", windows)))]
-use crate::windows::WorkbenchWindows;
-
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{Emitter, Manager};
 
@@ -29,6 +26,8 @@ impl ApplicationFocus {
 pub fn changed(app: &tauri::AppHandle, focused: bool) {
     let generation = app.state::<ApplicationFocus>().changed(focused);
     if focused {
+        #[cfg(target_os = "macos")]
+        crate::window_groups::detach_deferred(app);
         return;
     }
     let app = app.clone();
@@ -90,7 +89,7 @@ pub(crate) fn application_active(app: &tauri::AppHandle) -> bool {
         process == std::process::id()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    app.workbench_windows().values().any(|w| w.is_focused().unwrap_or(true))
+    app.webview_windows().values().any(|w| w.is_focused().unwrap_or(true))
 }
 
 #[cfg(test)]

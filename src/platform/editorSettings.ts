@@ -47,6 +47,21 @@ export interface LanguageCodeStyle {
   /** SQL › Case: Reformat Code's case for keywords and unquoted identifiers. */
   keywordCase?: SqlWordCase;
   identifierCase?: SqlWordCase;
+  /** Java: organize imports switches to a wildcard import once this many classes of one package are used (jdtls passthrough). */
+  classCountToUseImportWithStar?: number;
+  /** Java: organize imports switches to a wildcard static import once this many names are used (jdtls passthrough). */
+  namesCountToUseStaticImportWithStar?: number;
+  /** JavaScript / TypeScript › Punctuation (unset: tsserver's default, `ignore` / `auto`). */
+  semicolons?: "ignore" | "insert" | "remove";
+  quotes?: "auto" | "single" | "double";
+  /** JavaScript / TypeScript › Spaces, by tsserver format option (`insertSpaceAfterCommaDelimiter`). */
+  spaces?: Record<string, boolean>;
+  /** JavaScript / TypeScript › Imports (unset: tsserver's default, `shortest` / `auto`). */
+  importModuleSpecifier?: "shortest" | "relative" | "non-relative" | "project-relative";
+  importModuleSpecifierEnding?: "auto" | "minimal" | "index" | "js";
+  /** Do not auto-import from these globs / specifiers matching these regular expressions. */
+  autoImportFileExcludePatterns?: string[];
+  autoImportSpecifierExcludeRegexes?: string[];
 }
 
 /** IDEA's SQL word case: To upper / To lower / Do not change. */
@@ -132,6 +147,9 @@ export const EDITOR_EXTRA_DEFAULTS = {
     keepTrailingOnCaretLine: true,
     removeTrailingBlankLines: false,
     richTextCopy: true,
+    /** Gutter › Highlight modified lines in the gutter / in error stripe on the scrollbar. */
+    highlightModifiedLines: true,
+    highlightModifiedLinesInScrollbar: true,
   },
   appearance: {
     caretBlinking: true,
@@ -206,10 +224,18 @@ export const EDITOR_EXTRA_DEFAULTS = {
     semicolonAtStatementEnd: true,
     simultaneousTagEditing: true,
     reformatOnPaste: "indentEachLine",
+    /** Advanced Settings: Copy/Cut with no selection copies the caret lines. */
+    copyLineWhenNoSelection: true,
+    /** Advanced Settings: Copy selects the lines it copied. */
+    selectCopiedLine: true,
+    /** Advanced Settings: linewise paste above the caret, at the caret, or trimmed at mid-line. */
+    linePasteMode: "above" as LinePasteMode,
     escapeOnPaste: true,
     smartIndent: true,
     insertDocStub: true,
     backspaceUnindent: "autoindent",
+    /** The styles Cycle Identifier Case goes through. */
+    cycleCase: { snake: true, screaming: true, kebab: true, camel: true, pascal: true },
   },
   codeEditing: {
     highlightUsages: true,
@@ -252,10 +278,25 @@ export const EDITOR_EXTRA_DEFAULTS = {
     formatterOnTag: "@formatter:on",
     formatterTagsRegexp: false,
   },
-  encodings: { global: "utf-8", project: "utf-8", properties: "iso-8859-1", nativeToAscii: false, utf8Bom: "never" },
+  encodings: {
+    global: "utf-8",
+    project: "utf-8",
+    properties: "iso-8859-1",
+    nativeToAscii: false,
+    utf8Bom: "never",
+    /** Project-relative path of a file or folder (`/` separators) to its encoding label. */
+    mappings: {} as Record<string, string>,
+  },
 };
 
 export type EditorExtras = typeof EDITOR_EXTRA_DEFAULTS;
+
+/** JetBrains Advanced Settings: behavior when pasting text copied linewise. */
+export type LinePasteMode = "above" | "caret" | "trim";
+export type LineClipboardOptions = Pick<
+  EditorExtras["smartKeys"],
+  "copyLineWhenNoSelection" | "selectCopiedLine" | "linePasteMode"
+>;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === "object" && !Array.isArray(v);
@@ -314,10 +355,14 @@ export function validateEditorExtras(raw: unknown): EditorExtras {
   const out = coerceLike(raw, EDITOR_EXTRA_DEFAULTS);
   if (!["active", "all"].includes(out.general.wheelZoomScope)) out.general.wheelZoomScope = "active";
   if (!["ask", "always", "never"].includes(out.autoImport.importsOnPaste)) out.autoImport.importsOnPaste = "ask";
+  if (!["above", "caret", "trim"].includes(out.smartKeys.linePasteMode)) out.smartKeys.linePasteMode = "above";
   if (!["hover", "always"].includes(out.folding.outlineVisibility)) out.folding.outlineVisibility = "hover";
   if (!DOCSTRING_FORMATS.includes(out.docstringFormat)) out.docstringFormat = "rest";
   for (const k of ["codeVisionUsagesPosition", "codeVisionAuthorPosition"] as const)
     if (!["top", "right"].includes(out.inlay[k])) out.inlay[k] = "top";
+  out.encodings.mappings = Object.fromEntries(
+    Object.entries(out.encodings.mappings).filter(([, label]) => typeof label === "string"),
+  );
   out.rainbowBracketColors = Math.min(5, Math.max(2, Math.round(out.rainbowBracketColors)));
   out.fontWeight = fontWeightOf(out.fontWeight, EDITOR_EXTRA_DEFAULTS.fontWeight);
   out.boldFontWeight = fontWeightOf(out.boldFontWeight, EDITOR_EXTRA_DEFAULTS.boldFontWeight);

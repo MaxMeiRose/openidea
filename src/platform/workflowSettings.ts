@@ -11,6 +11,7 @@ import type {
   HotSwapPolicy,
   StashDiffTarget,
 } from "@/bindings";
+import { call, commands } from "./ipc";
 import { useProject } from "./project";
 import { DEFAULT_REMOTE, validateRemote, type RemoteSettings } from "./remoteSettings";
 import type { CommitAiProvider } from "./commitAiSettings";
@@ -28,6 +29,8 @@ export interface IssueLinkValid {
 }
 
 export interface GitSettingsValid {
+  /** Git integration on; off, no repository is found, no git runs and the Git UI is hidden. */
+  enabled: boolean;
   annotate: { ignoreWhitespace: boolean; movement: GitAnnotateMovement };
   inlineBlame: boolean;
   inlineBlameClickable: boolean;
@@ -70,6 +73,8 @@ export interface CommitSettingsValid {
   reformat: boolean;
   optimizeImports: boolean;
   cleanup: boolean;
+  /** Apply Ruff's safe lint fixes before composing the commit, independently of formatting. */
+  fixOnCommit: boolean;
   blankLineAfterSubject: boolean;
   limitSubject: boolean;
   subjectLimit: number;
@@ -204,11 +209,16 @@ export interface TerminalSettingsValid {
   closeOnExit: boolean;
   mouseReporting: boolean;
   copyOnSelection: boolean;
+  /** Programs may set the clipboard with OSC 52 (tmux, Neovim, TUIs over SSH); never read it. */
+  osc52Clipboard: boolean;
   pasteOnMiddleClick: boolean;
+  /** Right-click pastes instead of opening the context menu (Ctrl or Shift + right-click still opens it). */
+  rightClickPaste: boolean;
   overrideIdeShortcuts: boolean;
   shellIntegration: boolean;
   highlightHyperlinks: boolean;
   highlightSelection: boolean;
+  runCommandsUsingIde: boolean;
   optionAsMeta: boolean;
   escapeToEditor: boolean;
   cursorShape: CursorShape;
@@ -283,6 +293,8 @@ export const WORKFLOW_LIMITS = {
   terminalFontSize: { min: 6, max: 72 },
   terminalLineHeight: { min: 0.5, max: 3 },
   terminalColumnWidth: { min: 0.5, max: 2 },
+  agentChatFontSize: { min: 6, max: 72 },
+  agentCodeFontSize: { min: 6, max: 72 },
 } as const;
 
 export const DEFAULT_EXTERNAL_TOOL: ExternalToolValid = {
@@ -307,6 +319,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     limitHistory: true,
     historyLimit: 1000,
     git: {
+      enabled: true,
       annotate: { ignoreWhitespace: true, movement: "none" },
       inlineBlame: false,
       inlineBlameClickable: true,
@@ -347,6 +360,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
       reformat: false,
       optimizeImports: false,
       cleanup: false,
+      fixOnCommit: false,
       blankLineAfterSubject: true,
       limitSubject: true,
       subjectLimit: 72,
@@ -439,11 +453,14 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     closeOnExit: true,
     mouseReporting: true,
     copyOnSelection: false,
+    osc52Clipboard: true,
     pasteOnMiddleClick: true,
+    rightClickPaste: false,
     overrideIdeShortcuts: true,
     shellIntegration: true,
     highlightHyperlinks: true,
     highlightSelection: true,
+    runCommandsUsingIde: true,
     optionAsMeta: false,
     escapeToEditor: false,
     cursorShape: "block",
@@ -499,6 +516,7 @@ export function validateVcs(raw: unknown): VcsSettingsValid {
     limitHistory: bool(v.limitHistory, d.limitHistory),
     historyLimit: num(v.historyLimit, d.historyLimit, L.historyLimit, true),
     git: {
+      enabled: bool(g.enabled, d.git.enabled),
       annotate: {
         ignoreWhitespace: bool(annotate.ignoreWhitespace, d.git.annotate.ignoreWhitespace),
         movement: oneOf(annotate.movement, ["none", "withinFile", "acrossFiles"], d.git.annotate.movement),
@@ -542,6 +560,7 @@ export function validateVcs(raw: unknown): VcsSettingsValid {
       reformat: bool(c.reformat, d.commit.reformat),
       optimizeImports: bool(c.optimizeImports, d.commit.optimizeImports),
       cleanup: bool(c.cleanup, d.commit.cleanup),
+      fixOnCommit: bool(c.fixOnCommit, d.commit.fixOnCommit),
       blankLineAfterSubject: bool(c.blankLineAfterSubject, d.commit.blankLineAfterSubject),
       limitSubject: bool(c.limitSubject, d.commit.limitSubject),
       subjectLimit: num(c.subjectLimit, d.commit.subjectLimit, L.messageLimit, true),
@@ -685,11 +704,14 @@ export function validateTerminal(raw: unknown): TerminalSettingsValid {
     closeOnExit: bool(v.closeOnExit, d.closeOnExit),
     mouseReporting: bool(v.mouseReporting, d.mouseReporting),
     copyOnSelection: bool(v.copyOnSelection, d.copyOnSelection),
+    osc52Clipboard: bool(v.osc52Clipboard, d.osc52Clipboard),
     pasteOnMiddleClick: bool(v.pasteOnMiddleClick, d.pasteOnMiddleClick),
+    rightClickPaste: bool(v.rightClickPaste, d.rightClickPaste),
     overrideIdeShortcuts: bool(v.overrideIdeShortcuts, d.overrideIdeShortcuts),
     shellIntegration: bool(v.shellIntegration, d.shellIntegration),
     highlightHyperlinks: bool(v.highlightHyperlinks, d.highlightHyperlinks),
     highlightSelection: bool(v.highlightSelection, d.highlightSelection),
+    runCommandsUsingIde: bool(v.runCommandsUsingIde, d.runCommandsUsingIde),
     optionAsMeta: bool(v.optionAsMeta, d.optionAsMeta),
     escapeToEditor: bool(v.escapeToEditor, d.escapeToEditor),
     cursorShape: oneOf(v.cursorShape, ["block", "underline", "bar"] as const, d.cursorShape),
@@ -792,6 +814,13 @@ export function workflowSettings(): WorkflowSettings {
   return cached;
 }
 
+/** Settings › Console › Use soft wraps in console, written by the consoles' toolbar toggle. */
+export async function setConsoleSoftWrap(softWrap: boolean): Promise<void> {
+  useProject.setState({
+    settings: await call(commands.settingsSet("global", "console.softWrap", JSON.stringify(softWrap))),
+  });
+}
+
 /** React hook over one section, e.g. `useWorkflowSettings((s) => s.terminal)`. */
 export function useWorkflowSettings<T>(select: (s: WorkflowSettings) => T): T {
   return useProject((p) => {
@@ -801,6 +830,11 @@ export function useWorkflowSettings<T>(select: (s: WorkflowSettings) => T): T {
     }
     return select(cached);
   });
+}
+
+/** Main menu entries (submenu and action ids) left out while Settings › Git › Enable Git integration is off. */
+export function hiddenMenuEntries(settings: WorkflowSettings = workflowSettings()): string[] {
+  return settings.vcs.git.enabled ? [] : ["git", "vcs.cloneProject"];
 }
 
 /** Calls `listener` whenever a section changes (deep-compared by JSON), not initially. */

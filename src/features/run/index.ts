@@ -43,18 +43,25 @@ import {
 import { runWithExecutor } from "./executors";
 import { notifyCwdError, withExpandedCwd } from "./cwdMacros";
 import { debugWithAgent, jdwpLaunch } from "./javaDebug";
+import { debugXcodeApp } from "./xcodeDebug";
 import { attachesToChild, debugAttachingToChild } from "./pluginAttach";
 import { RunDialogsOverlay } from "./dialogs";
 import { registerExternalTools } from "./externalTools";
 import { openImport } from "./importConfigs";
 import { registerComposerInstall } from "./composerInstall";
+import { registerNpmInstall } from "./npmInstall";
+import { registerXcodeFiles } from "./xcodeFiles";
 import { registerPubspecCommands } from "./pubspec";
 import { registerGoActions } from "./goActions";
+import { registerSwiftPackageActions } from "./swiftpmActions";
+import { registerCocoaPodsActions } from "./cocoapodsActions";
 import { registerRunTabActions } from "./runTabs";
 import { invalidateGoModules } from "./goModules";
 import { invalidatePythonPackages } from "./pythonPackages";
 import { RunWidget } from "./RunWidget";
+import { packageBinsRunAnything, watchPackageBinsChanges } from "./packageBins";
 import { runConfigsRunAnything } from "./runAnything";
+import { commandLinesRunAnything } from "./commandLines";
 import { runDirectory } from "./navigate";
 import {
   cleanupRemovedProject,
@@ -67,9 +74,9 @@ import { ServiceImportHost } from "./serviceImport";
 import { selectedBuildTarget } from "./buildTarget";
 import { configurationChecks } from "./configurationChecks";
 import { runBeforeLaunch } from "./beforeLaunch";
-import { compoundChildren } from "./configs";
-import { containerDebuggable, remoteDebugBlocked } from "./remote";
-import { debugInContainer } from "./containerDebug";
+import { compoundChildren, createdConfigs } from "./configs";
+import { targetDebuggable, remoteDebugBlocked } from "./remote";
+import { debugOnTarget } from "./targetDebug";
 import { isDebugOnly, registerBuiltinTypes } from "./types";
 import { isZigBuildStep, zigDebugTarget } from "./zigDebug";
 import { junitType } from "./junitType";
@@ -81,6 +88,7 @@ import {
 } from "./applicationUpdate";
 import { hotReload, hotReloadSession, hotRestart, syncFlutterRunApps } from "./flutterHotReload";
 import { registerFlutterBuildActions } from "./flutterBuild";
+import { registerXcodeCleanActions } from "./xcodeClean";
 import { npmGutter } from "./npmGutter";
 import { launchSettingsGutter } from "./launchSettingsGutter";
 import { runGutter } from "./runGutter";
@@ -205,14 +213,19 @@ async function debugLaunch(config: RunConfig, chain: readonly string[], show?: b
   }
   if (!(await prepareLaunch(config, chain, show))) return;
   if (config.kind === UNITY_CONFIG_KIND) return showUnityAttach(config);
-  // Python on a Docker / Compose target: debugpy in the container, the debugger attaches.
-  if (containerDebuggable(config) && getAction("debug.attach")) {
-    await debugInContainer(config);
+  // Python on an SSH / Docker / Compose target: debugpy there, the debugger attaches.
+  if (targetDebuggable(config) && getAction("debug.attach")) {
+    await debugOnTarget(config);
     return;
   }
   // A plugin configuration whose debugger attaches to a process the run starts.
   if (attachesToChild(config) && getAction("debug.attach")) {
     await debugAttachingToChild(config, { show, prepared: true });
+    return;
+  }
+  // An Xcode scheme: the app is launched suspended on the simulator and lldb-dap attaches to it.
+  if (config.kind === "xcode" && getAction("debug.attach")) {
+    await debugXcodeApp(config, show);
     return;
   }
   // Remote JVM Debug, Go Remote…: the debugger attaches, nothing is launched here.
@@ -466,12 +479,20 @@ export function activate(): () => void {
     }),
     registerTitleItem({ id: "run.widget", title: "Run Widget", align: "right", priority: 0, component: RunWidget }),
     registerRunAnythingProvider(runConfigsRunAnything),
+    registerRunAnythingProvider(packageBinsRunAnything),
+    registerRunAnythingProvider(commandLinesRunAnything),
+    watchPackageBinsChanges(),
     registerBuiltinTypes(),
     registerRunConfigType(junitType),
     registerGoActions(),
+    registerSwiftPackageActions(),
     registerFlutterBuildActions(),
+    registerXcodeCleanActions(),
+    registerCocoaPodsActions(),
     registerRunTabActions(),
     registerComposerInstall(),
+    registerNpmInstall(),
+    registerXcodeFiles(),
     registerPubspecCommands(),
     registerOverlay({ id: "run.chooser", component: ConfigChooserOverlay }),
     registerOverlay({
@@ -818,6 +839,24 @@ export function activate(): () => void {
         run: () => testTree.toggleDurations?.(),
       },
       {
+        id: "run.toggleTrackRunningTest",
+        title: "Track Running Test",
+        category: "Run",
+        when: "projectOpen",
+        enabled: () => testTree.toggleTrackRunning !== null,
+        toggled: () => testTree.trackRunning === true,
+        run: () => testTree.toggleTrackRunning?.(),
+      },
+      {
+        id: "run.toggleSelectFirstFailedTest",
+        title: "Select First Failed Test When Finished",
+        category: "Run",
+        when: "projectOpen",
+        enabled: () => testTree.toggleSelectFirstFailed !== null,
+        toggled: () => testTree.selectFirstFailed === true,
+        run: () => testTree.toggleSelectFirstFailed?.(),
+      },
+      {
         id: "run.reloadConfigs",
         title: "Reload Run Configurations",
         category: "Run",
@@ -837,6 +876,21 @@ export function activate(): () => void {
         hidden: true,
         when: "projectOpen",
         run: ({ arg }) => startAgentRun(arg as AgentRunRequest),
+      },
+      {
+        id: "run.mcpStart",
+        title: "Run Configuration for an Agent",
+        description:
+          "Starts the configuration the MCP server's `execute_run_configuration` prepared (before launch tasks done) in a Run tool window tab; throws when it did not start.",
+        category: "Run",
+        hidden: true,
+        when: "projectOpen",
+        run: async ({ arg }) => {
+          const session = await startRun(arg as import("@/bindings").RunConfig, undefined, undefined, {
+            prepared: true,
+          });
+          if (!session || session.status === "failed") throw new Error("The run did not start");
+        },
       },
       {
         id: "run.pluginStart",
@@ -919,17 +973,18 @@ export function activate(): () => void {
       {
         id: "run.createConfig",
         title: "Create Run Configuration",
-        description: "Saves the given `RunConfig` as a user configuration and opens it in Edit Configurations.",
+        description:
+          "Saves the given `RunConfig` as a user configuration and opens it in Edit Configurations; a saved one with its id opens unchanged.",
         category: "Run",
         hidden: true,
         when: "projectOpen",
         run: async ({ arg }) => {
           if (!arg || typeof arg !== "object") return;
           await ensureConfigs();
-          const config: RunConfig = { ...(arg as RunConfig), detected: false };
+          const config = arg as RunConfig;
           const { configs, temporary } = useRun.getState();
-          const user = configs.filter((c) => !c.detected && !temporary.includes(c.id) && c.id !== config.id);
-          await saveUserConfigs([...user, config]);
+          const created = createdConfigs(configs, temporary, config);
+          if (created) await saveUserConfigs(created);
           selectConfig(config.id);
           useRun.setState({ editorOpen: true, chooserOpen: false, editTarget: config.id });
         },

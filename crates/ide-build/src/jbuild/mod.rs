@@ -46,6 +46,16 @@ fn subdir(root: &Path, rel: &str) -> PathBuf {
     root.join(rel).components().collect()
 }
 
+/// The `-pl` value selecting `projects` in their Maven reactor, by `groupId:artifactId`. Their
+/// directories are the absolute `basedir`s Maven reported, which need not share a spelling with the
+/// opened folder (drive letter case, separators, links), so a path selector could miss the reactor.
+fn maven_project_selection<'a>(projects: impl Iterator<Item = &'a ProjectModel>) -> String {
+    let mut selection: Vec<String> = projects.map(|p| format!("{}:{}", p.group_id, p.artifact_id)).collect();
+    selection.sort();
+    selection.dedup();
+    selection.join(",")
+}
+
 /// The resident part of the build: javac servers and one lock per reactor.
 #[derive(Default)]
 pub struct JavaBuildService {
@@ -441,7 +451,7 @@ impl JavaBuild<'_> {
         let record = model::load_record(&model::reactor_dir(self.cache, &top.key()))?;
         let project = record.model.projects.iter().find(|p| p.dir == module)?;
         let paths = class_paths(project, test);
-        paths.first().is_some_and(|p| p.is_dir()).then_some(paths)
+        paths.first().is_some_and(|p| p.exists()).then_some(paths)
     }
 
     /// Builds `target`. A launch gets the classpath to run with; the others an empty one.
@@ -691,17 +701,8 @@ impl JavaBuild<'_> {
         let out = model::output_root(self.cache, &top.key());
         let step = match top {
             Reactor::Maven(top) => {
-                let top_dir = subdir(self.root, &top.dir);
-                let mut selection: Vec<String> = changed
-                    .iter()
-                    .map(|(p, _, _)| {
-                        let rel = p.dir.strip_prefix(&top_dir).unwrap_or(&p.dir).to_string_lossy().replace('\\', "/");
-                        if rel.is_empty() { ".".to_owned() } else { rel }
-                    })
-                    .collect();
-                selection.sort();
-                selection.dedup();
-                let mut extra = vec!["-q".to_owned(), "-pl".to_owned(), selection.join(",")];
+                let selection = maven_project_selection(changed.iter().map(|(p, _, _)| *p));
+                let mut extra = vec!["-q".to_owned(), "-pl".to_owned(), selection];
                 extra.push("resources:resources".into());
                 if changed.iter().any(|(_, test, _)| *test) {
                     extra.push("resources:testResources".into());
@@ -1039,7 +1040,7 @@ fn launch_projects<'a>(model: &'a ReactorModel, target: &'a ProjectModel, test: 
         if test {
             visit(project, false, by_output, by_test_output, seen, out);
         }
-        for entry in &project.set(test).classpath {
+        for entry in project.set(test).classpath.iter().chain(&project.set(test).runtime_classpath) {
             if let Some(upstream) = by_output.get(entry.as_path()).filter(|p| p.dir != project.dir) {
                 visit(upstream, false, by_output, by_test_output, seen, out);
             } else if let Some(upstream) = by_test_output.get(entry.as_path()).filter(|p| p.dir != project.dir) {
@@ -1061,10 +1062,12 @@ fn class_paths(target: &ProjectModel, test: bool) -> Vec<PathBuf> {
             out.push(p.clone());
         }
     };
-    if test {
-        push(&target.test.output);
+    if target.packaging != "pom" {
+        if test {
+            push(&target.test.output);
+        }
+        push(&target.main.output);
     }
-    push(&target.main.output);
     for entry in &target.set(test).runtime_classpath {
         push(entry);
     }

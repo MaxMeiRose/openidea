@@ -1,11 +1,12 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { renderMath } from "@/editor/lsp/markdownMath";
+import { renderMath } from "@/editor/lsp/renderMarkdownMath";
 import {
   createMarkdownRenderer,
   frontMatter,
   headingLine,
+  isRenderedFence,
   joinPath,
   previewLineAtOffset,
   previewOffsetForLine,
@@ -13,6 +14,34 @@ import {
   resolveLink,
   slugify,
 } from "./render";
+
+it("marks only rendered Markdown fences for copying", () => {
+  const source = [
+    "```bash args\nprintf '%s' '<>&'\n```",
+    "- Example\n\n  ~~~python\n  if True:\n      print(1)\n  ~~~",
+    "> ```\n> Plain\n> ```",
+    "    indented",
+    '<pre DATA-MARKDOWN-FENCE><code class="language-bash">raw HTML</code></pre>',
+    '<pre data-markdown-fence="arbitrary"><code>raw marker</code></pre>',
+    "```mermaid\ngraph TD\n```",
+  ].join("\n\n");
+  const render = createMarkdownRenderer();
+  const expected = renderMarkdown(source);
+  expect(render(source)).toBe(expected);
+  expect(render(source + "\n\nNext paragraph")).toBe(renderMarkdown(source + "\n\nNext paragraph"));
+
+  const root = document.createElement("div");
+  root.innerHTML = expected;
+  expect([...root.querySelectorAll("pre")].map((pre) => [isRenderedFence(pre), pre.textContent?.trim()])).toEqual([
+    [true, "printf '%s' '<>&'"],
+    [true, "if True:\n    print(1)"],
+    [true, "Plain"],
+    [false, "indented"],
+    [false, "raw HTML"],
+    [false, "raw marker"],
+    [true, "graph TD"],
+  ]);
+});
 
 describe("front matter", () => {
   const skill =
@@ -341,6 +370,9 @@ describe("markdown preview rendering", () => {
       anchor: "intro",
     });
     expect(resolveLink(file, "javascript:alert(1)")).toBeNull();
+    // Not percent-encoding (raw HTML, docutils): taken as written.
+    expect(resolveLink(file, "50%off.png")).toEqual({ kind: "file", path: "/repo/docs/50%off.png" });
+    expect(resolveLink(file, "#100%")).toEqual({ kind: "anchor", id: "100%" });
     expect(joinPath("C:/repo/docs", "../a.md")).toBe("C:/repo/a.md");
     expect(joinPath("C:/repo/docs", "D:/shared/a.md")).toBe("D:/shared/a.md");
     expect(joinPath("/repo", "../../a.md")).toBe("/a.md");

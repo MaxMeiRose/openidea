@@ -167,15 +167,7 @@ impl AppState {
     }
 
     pub fn record_project(&self, project: &Project) -> IdeResult<()> {
-        let info = ide_host::ops::project::info(project);
-        let attached = info.workspace.as_ref().is_some_and(|w| !w.is_container(&project.root));
-        let branch = if attached {
-            None
-        } else {
-            project.repos.read().primary().and_then(|r| r.branch_info().ok()).and_then(|b| b.head)
-        };
-        self.recent.touch(&project.root, branch)?;
-        self.recent.rename(&project.root, Some(&info.display_name))?;
+        ide_host::ops::project::record_recent(&self.recent, project)?;
         crate::jump_list::refresh(&self.app, self.recent.list());
         Ok(())
     }
@@ -197,9 +189,13 @@ impl AppState {
     /// Called on the event-loop thread (window destruction, the `close_project`
     /// command), so it must not wait for the project's workers to shut down.
     pub fn close_project(&self, window: &str) {
+        self.close_project_with(window, ide_agent::AgentShutdownReason::WindowClose);
+    }
+
+    pub fn close_project_with(&self, window: &str, reason: ide_agent::AgentShutdownReason) {
         crate::system_notifications::clear_window(window);
         self.remote_dev.disconnect(window);
-        self.host.close_project_detached(window);
+        self.host.close_project_detached_with(window, reason);
     }
 }
 

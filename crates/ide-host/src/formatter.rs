@@ -15,6 +15,52 @@ const OXFMT_CONFIGS: [&str; 4] = [".oxfmtrc.json", ".oxfmtrc.jsonc", "oxfmt.conf
 /// A Biome configuration, or Biome installed as a project dependency (it then uses its defaults).
 const BIOME_MARKERS: [&str; 3] = ["biome.json", "biome.jsonc", "node_modules/@biomejs/biome/package.json"];
 
+/// dprint's configuration files, and dprint installed as a project dependency.
+const DPRINT_MARKERS: [&str; 5] =
+    ["dprint.json", ".dprint.json", "dprint.jsonc", ".dprint.jsonc", "node_modules/dprint/package.json"];
+
+/// The nearest of `names` in `file`'s folder or above, up to the project `root` (none outside it).
+fn find_in_project(file: &Path, root: &Path, names: &[&str]) -> Option<PathBuf> {
+    file.parent()?
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .find_map(|dir| names.iter().map(|name| dir.join(name)).find(|p| p.is_file()))
+}
+
+fn dprint_project(file: &Path, root: &Path) -> bool {
+    find_in_project(file, root, &DPRINT_MARKERS).is_some()
+}
+
+/// `dprint editor-info` results by configuration file (the project root without one) and the
+/// configuration's modification time. Failures are kept too: an offline plugin download would
+/// otherwise time out again on every format.
+// ponytail: `extends` files and a configuration outside the project are not watched; editing one needs a change of the project's file (or a restart).
+type EditorInfo = (Option<std::time::SystemTime>, IdeResult<String>);
+static DPRINT_EDITOR_INFO: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, EditorInfo>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether the dprint configuration found for `file` (from its folder, as dprint finds it) has a
+/// plugin for it. `retry` runs `editor-info` again after a remembered failure.
+fn dprint_covers(tools: &Tools, custom: Option<&Path>, file: &Path, root: &Path, retry: bool) -> IdeResult<bool> {
+    let dir = file.parent().ok_or_else(|| IdeError::invalid("dprint: file has no directory"))?;
+    let config = find_in_project(file, root, &DPRINT_MARKERS[..4]);
+    let modified = config.as_ref().and_then(|c| std::fs::metadata(c).and_then(|m| m.modified()).ok());
+    let key = config.unwrap_or_else(|| root.to_path_buf());
+    let cached = {
+        let cache = DPRINT_EDITOR_INFO.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get(&key).filter(|(at, info)| *at == modified && !(retry && info.is_err())).map(|(_, info)| info.clone())
+    };
+    let info = cached.unwrap_or_else(|| {
+        let info = tools.formatter_command("dprint", file, custom).and_then(|mut command| {
+            command.current_dir(dir);
+            formatter::dprint_editor_info(command)
+        });
+        DPRINT_EDITOR_INFO.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (modified, info.clone()));
+        info
+    })?;
+    formatter::dprint_covers(&info, file)
+}
+
 /// Reformat Code uses Biome below a Biome configuration or installation, unless the nearest
 /// configuration turns its formatter off (Biome lints, another tool formats).
 fn biome_formats(file: &Path) -> bool {
@@ -28,6 +74,69 @@ fn biome_formats(file: &Path) -> bool {
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&ide_core::jsonc::strip(&text)).ok())
             .is_some_and(|v| v.pointer("/formatter/enabled") == Some(&serde_json::Value::Bool(false))),
         None => BIOME_MARKERS.iter().any(|name| formatter::find_up(file, Path::new(name)).is_some()),
+    }
+}
+
+const PRETTIER_CONFIGS: [&str; 18] = [
+    ".prettierrc",
+    ".prettierrc.json",
+    ".prettierrc.json5",
+    ".prettierrc.yaml",
+    ".prettierrc.yml",
+    ".prettierrc.toml",
+    ".prettierrc.js",
+    ".prettierrc.cjs",
+    ".prettierrc.mjs",
+    ".prettierrc.ts",
+    ".prettierrc.cts",
+    ".prettierrc.mts",
+    "prettier.config.js",
+    "prettier.config.cjs",
+    "prettier.config.mjs",
+    "prettier.config.ts",
+    "prettier.config.cts",
+    "prettier.config.mts",
+];
+
+/// A Prettier configuration applies to `file`: a configuration file or a `prettier` key in a
+/// `package.json` above it.
+fn prettier_configured(file: &Path) -> bool {
+    PRETTIER_CONFIGS.iter().any(|name| formatter::find_up(file, Path::new(name)).is_some())
+        || file.ancestors().skip(1).any(|dir| {
+            std::fs::read_to_string(dir.join("package.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .is_some_and(|v| v.get("prettier").is_some())
+        })
+}
+
+/// The languages whose server formats in the IDE's code style (`ts_code_style`).
+const CODE_STYLE_LANGUAGES: [&str; 4] = ["javascript", "javascriptreact", "typescript", "typescriptreact"];
+
+/// In Automatic mode, the project's own configuration of `tool` wins over the TypeScript server,
+/// whose output follows the IDE's code style. Not before the tool is installed (`resolves`): a fresh
+/// clone keeps formatting with the server until `npm install`.
+fn project_takes_over(tool: ExternalFormatter, language: &str, file: &Path, resolves: impl FnOnce() -> bool) -> bool {
+    CODE_STYLE_LANGUAGES.contains(&language) && project_configured(tool, file) && resolves()
+}
+
+/// Format on save runs the external tool: its own setting, or the editor's when the tool takes over
+/// from the language server (Black, dprint, or a project configuration), so saving keeps formatting.
+fn runs_on_save(tool: ExternalFormatter, run_on_save: bool, takes_over: bool, format_on_save: bool) -> bool {
+    run_on_save
+        || ((matches!(tool, ExternalFormatter::Black | ExternalFormatter::Dprint) || takes_over) && format_on_save)
+}
+
+/// The project configures `tool`. Every formatter needs an arm. dprint is chosen before this check
+/// (`dprint_project`), so it never reaches it.
+fn project_configured(tool: ExternalFormatter, file: &Path) -> bool {
+    match tool {
+        ExternalFormatter::Prettier => prettier_configured(file),
+        ExternalFormatter::Oxfmt => {
+            OXFMT_CONFIGS.iter().any(|name| formatter::find_up(file, Path::new(name)).is_some())
+        }
+        ExternalFormatter::Biome => biome_formats(file),
+        ExternalFormatter::Ruff | ExternalFormatter::Black | ExternalFormatter::Dprint => false,
     }
 }
 
@@ -152,6 +261,12 @@ fn supports_external_format(language: &LanguageConfig, tool: ExternalFormatter) 
     }
 }
 
+/// The entry of the formatters' language lists that covers `language`. MDX was part of Markdown
+/// and follows its entry, so lists saved before it had its own language keep formatting it.
+fn formatter_language(language: &str) -> &str {
+    if language == "mdx" { "markdown" } else { language }
+}
+
 /// The external formatter of a file, for a language with an external formatter.
 /// `forced` names the tool (Reformat with Prettier, oxfmt, Biome, Ruff, or Black). Ruff is
 /// the base formatter for Python, replaced by Black when configured or selected; Biome,
@@ -186,7 +301,8 @@ fn external_tool(
             )))
         };
     }
-    let enabled = |tool| settings.formatter(tool).languages.iter().any(|l| l == language.id.as_str());
+    let id = formatter_language(language.id.as_str());
+    let enabled = |tool| settings.formatter(tool).languages.iter().any(|l| l == id);
     if language.formatter.as_ref().is_some_and(|f| f.tool == "ruff") {
         return Ok(if enabled(Black) && (settings.black.prefer || black_configured(file)) {
             Some(Black)
@@ -283,6 +399,47 @@ fn minimal_edits(text: &str, edits: Vec<TextEdit>) -> Vec<TextEdit> {
         .collect()
 }
 
+/// The edits on the lines of `range`. Some servers (Intelephense, #6055) answer a range request
+/// with edits across the whole file; Reformat Code with a selection changes only the selected
+/// lines. An edit that reaches past them and keeps its line count is split into one per line.
+fn within_lines(text: &str, edits: Vec<TextEdit>, range: Range) -> Vec<TextEdit> {
+    let from = Pos::new(range.start.line, 0);
+    // A selection ending at a line start leaves that line out.
+    let to = if range.end.col == 0 && range.end.line > range.start.line {
+        range.end
+    } else {
+        Pos::new(range.end.line + 1, 0)
+    };
+    let doc = ide_text::Document::new(text);
+    edits
+        .into_iter()
+        .flat_map(|e| if e.range.start >= from && e.range.end <= to { vec![e] } else { per_line(&doc, e) })
+        .filter(|e| e.range.start >= from && e.range.end <= to)
+        .collect()
+}
+
+/// `edit` as one edit per line when it replaces as many lines as it inserts, else nothing.
+fn per_line(doc: &ide_text::Document, edit: TextEdit) -> Vec<TextEdit> {
+    let Range { start, end } = edit.range;
+    let lines: Vec<&str> = edit.new_text.split('\n').collect();
+    if lines.len() as u32 != end.line - start.line + 1 {
+        return Vec::new();
+    }
+    let width = |line: u32| doc.line(line).map_or(0, |l| l.encode_utf16().count() as u32);
+    lines
+        .into_iter()
+        .zip(start.line..=end.line)
+        .map(|(new_text, line)| TextEdit {
+            range: Range::new(
+                Pos::new(line, if line == start.line { start.col } else { 0 }),
+                Pos::new(line, if line == end.line { end.col } else { width(line) }),
+            ),
+            new_text: new_text.to_owned(),
+        })
+        .filter(|e| doc.slice(doc.pos_to_offset(e.range.start), doc.pos_to_offset(e.range.end)) != e.new_text)
+        .collect()
+}
+
 pub async fn format(
     host: &Host,
     window: &str,
@@ -291,16 +448,37 @@ pub async fn format(
     options: FormatOptions,
 ) -> IdeResult<Vec<TextEdit>> {
     let project = host.project(window)?;
-    let snap = project.documents.snapshot(doc)?;
-    let source = FormatSource {
-        path: snap.path,
-        language: snap.language,
-        text: snap.text,
-        doc: Some(doc),
-        version: snap.version,
-        read_only: snap.read_only,
+    // A notebook cell is a document of the language servers only: `documents` holds what the
+    // editor opened, so ⌥⌘L in a cell used to answer "document DocId#N is not open".
+    let source = match project.documents.snapshot(doc) {
+        Ok(snap) => FormatSource {
+            path: snap.path,
+            language: snap.language,
+            text: snap.text,
+            doc: Some(doc),
+            version: snap.version,
+            read_only: snap.read_only,
+        },
+        Err(e) => match project.lsp.cell_text(doc) {
+            Some(cell) => FormatSource {
+                path: cell_script_path(&cell.path).into(),
+                language: cell.language,
+                text: cell.text,
+                doc: Some(doc),
+                version: cell.version,
+                read_only: false,
+            },
+            None => return Err(e),
+        },
     };
     format_source(host, window, &project, source, range, options).await
+}
+
+/// The file name a formatter is given for a cell's text. It only picks the language and the
+/// settings: the text arrives on stdin. The notebook's own `.ipynb` would make Ruff parse the
+/// cell as notebook JSON instead of Python.
+fn cell_script_path(notebook: &Path) -> PathBuf {
+    notebook.with_extension("py")
 }
 
 /// Format a separate snapshot using the file's language, settings and formatter.
@@ -321,6 +499,95 @@ pub async fn format_text(
     let language = project.documents.language_of(&path, text.lines().next()).language;
     let source = FormatSource { path: path.into(), language, text, doc: None, version: 0, read_only: false };
     format_source(host, window, &project, source, None, options).await
+}
+
+/// Ruff safe fixes are independent of the formatter selection, language server and format-on-save setting.
+fn ruff_fix_enabled(language: &LanguageId, on_save: bool, settings: &Settings) -> bool {
+    language.as_str() == "python" && (!on_save || settings.languages.ruff.fix_on_save)
+}
+
+/// Apply `ruff check --fix-only` to the supplied (possibly unsaved) text without writing the file.
+fn ruff_fix_edits(
+    tools: &Tools,
+    settings: &Settings,
+    root: &Path,
+    path: &Path,
+    language: &LanguageId,
+    text: &str,
+    on_save: bool,
+) -> IdeResult<Vec<TextEdit>> {
+    if !ruff_fix_enabled(language, on_save, settings) {
+        return Ok(Vec::new());
+    }
+    let config_file = ide_sdk::apply::ruff_configuration(root, &settings.languages.ruff.configuration_directory)?;
+    let custom = ide_sdk::apply::setting_path(root, &settings.languages.ruff.path)
+        .or_else(|| interpreter_tool(root, path.parent(), settings, "ruff"));
+    let mut command = tools.formatter_command("ruff", path, custom.as_deref())?;
+    let dir = config_file.as_deref().and_then(Path::parent).or_else(|| path.parent());
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    command.args(formatter::ruff_safe_fix_arguments(path, config_file.as_deref()));
+    let fixed = formatter::run("ruff", command, text, &Default::default())?;
+    if excluded_output(text, &fixed) {
+        return Ok(Vec::new());
+    }
+    Ok(diff_edits(&ide_text::Document::new(text), &fixed))
+}
+
+async fn ruff_fix_source(
+    host: &Host,
+    window: &str,
+    project: &crate::Project,
+    snap: &FormatSource,
+    on_save: bool,
+) -> IdeResult<Vec<TextEdit>> {
+    let settings = project.settings.effective();
+    if !ruff_fix_enabled(&snap.language, on_save, &settings) {
+        return Ok(Vec::new());
+    }
+    host.require_trust(window)?;
+    if snap.read_only {
+        return Err(IdeError::invalid("The file is read-only"));
+    }
+    let tools = Tools::new(&host.local_data_dir);
+    let root = project.root.clone();
+    let path = snap.path.0.clone();
+    let language = snap.language.clone();
+    let text = snap.text.clone();
+    tokio::task::spawn_blocking(move || ruff_fix_edits(&tools, &settings, &root, &path, &language, &text, on_save))
+        .await
+        .map_err(|e| IdeError::internal(e.to_string()))?
+        .map_err(|e| e.with_tool("ruff"))
+}
+
+/// Apply Ruff's safe lint fixes to the current unsaved document.
+pub async fn ruff_fix(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<TextEdit>> {
+    let project = host.project(window)?;
+    let snap = project.documents.snapshot(doc)?;
+    let source = FormatSource {
+        path: snap.path,
+        language: snap.language,
+        text: snap.text,
+        doc: Some(doc),
+        version: snap.version,
+        read_only: snap.read_only,
+    };
+    ruff_fix_source(host, window, &project, &source, true).await
+}
+
+/// Apply Ruff's safe lint fixes to a separate snapshot using the file's language and Ruff settings.
+pub async fn ruff_fix_text(host: &Host, window: &str, path: PathBuf, text: String) -> IdeResult<Vec<TextEdit>> {
+    let project = host.project(window)?;
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(IdeError::invalid("Ruff safe fixes require a file path"));
+    }
+    if text.len() as u64 > ide_vfs::LARGE_FILE_THRESHOLD {
+        return Ok(Vec::new());
+    }
+    let language = project.documents.language_of(&path, text.lines().next()).language;
+    let source = FormatSource { path: path.into(), language, text, doc: None, version: 0, read_only: false };
+    ruff_fix_source(host, window, &project, &source, false).await
 }
 
 struct FormatSource {
@@ -492,18 +759,58 @@ async fn provider_edits(
         }
         return Ok(Some(edits));
     }
-    let mut selected = external_tool(options.tool, language.as_ref(), &snap.path, &settings.languages)?;
+    // dprint formats what its configuration covers, before the language's own formatters.
+    let dprint = &settings.languages.dprint;
+    let forced_dprint = options.tool == Some(ExternalFormatter::Dprint);
+    let auto_dprint = options.tool.is_none()
+        && (dprint.prefer || dprint_project(&snap.path, &project.root))
+        && project.require_trust().is_ok();
+    let mut selected = None;
+    if forced_dprint || auto_dprint {
+        host.require_trust(window)?;
+        let tools = Tools::new(&host.local_data_dir);
+        let custom = ide_sdk::apply::setting_path(&project.root, &dprint.path);
+        let (path, root) = (snap.path.clone(), project.root.clone());
+        let covers =
+            tokio::task::spawn_blocking(move || dprint_covers(&tools, custom.as_deref(), &path, &root, forced_dprint))
+                .await
+                .map_err(|e| IdeError::internal(e.to_string()))?;
+        match covers {
+            Ok(true) => selected = Some(ExternalFormatter::Dprint),
+            Ok(false) if forced_dprint => {
+                return Err(
+                    IdeError::invalid("The dprint configuration has no plugin for this file").with_tool("dprint")
+                );
+            }
+            Ok(false) => {}
+            Err(e) if forced_dprint => return Err(e.with_tool("dprint")),
+            // Not installed, no configuration, plugins not downloadable: the usual formatter.
+            Err(e) => tracing::warn!("dprint editor-info failed, using the usual formatter: {}", e.message),
+        }
+    }
+    if selected.is_none() {
+        selected = external_tool(options.tool, language.as_ref(), &snap.path, &settings.languages)?;
+    }
+    let mut takes_over = false;
     // Black is selected only when configured or preferred: the Ruff server's formatting doesn't replace it.
     if let Some(tool) = selected
         && options.tool.is_none()
+        && tool != ExternalFormatter::Dprint
         && tool != ExternalFormatter::Black
         && !settings.languages.formatter(tool).prefer
-        && match doc {
-            Some(doc) => project.lsp.can_format(doc).await?,
-            None => project.lsp.can_format_text(&snap.path, &snap.language).await,
-        }
     {
-        selected = None;
+        takes_over = project_takes_over(tool, snap.language.as_str(), &snap.path, || {
+            let custom = ide_sdk::apply::setting_path(&project.root, &settings.languages.formatter(tool).path);
+            Tools::new(&host.local_data_dir).formatter_command(tool.name(), &snap.path, custom.as_deref()).is_ok()
+        });
+        if !takes_over
+            && match doc {
+                Some(doc) => project.lsp.can_format(doc).await?,
+                None => project.lsp.can_format_text(&snap.path, &snap.language).await,
+            }
+        {
+            selected = None;
+        }
     }
     let Some(selected) = selected else {
         if options.on_save && !settings.editor.format_on_save {
@@ -514,22 +821,35 @@ async fn provider_edits(
             None => project.lsp.format_text(&snap.path, &snap.language, &snap.text, options).await?,
         };
         let text = snap.text;
-        return tokio::task::spawn_blocking(move || Some(minimal_edits(&text, edits)))
-            .await
-            .map_err(|e| IdeError::internal(e.to_string()));
+        return tokio::task::spawn_blocking(move || {
+            let edits = minimal_edits(&text, edits);
+            Some(match range {
+                Some(range) => within_lines(&text, edits, range),
+                None => edits,
+            })
+        })
+        .await
+        .map_err(|e| IdeError::internal(e.to_string()));
     };
     let tool_settings = settings.languages.formatter(selected);
-    // Black takes over from the language server in its projects, so Format on save runs it too.
-    let runs_on_save =
-        tool_settings.run_on_save || (selected == ExternalFormatter::Black && settings.editor.format_on_save);
-    if options.on_save && !runs_on_save {
+    if options.on_save && !runs_on_save(selected, tool_settings.run_on_save, takes_over, settings.editor.format_on_save)
+    {
         return Ok(None);
     }
     host.require_trust(window)?;
     if snap.read_only {
         return Err(IdeError::invalid("The file is read-only"));
     }
-    let config = language.and_then(|l| l.formatter).expect("external_tool selects languages with a formatter");
+    let config = language
+        .and_then(|l| l.formatter)
+        .or_else(|| {
+            (selected == ExternalFormatter::Dprint).then(|| ide_language::FormatterConfig {
+                tool: "dprint".into(),
+                parser: String::new(),
+                range: false,
+            })
+        })
+        .expect("external_tool selects languages with a formatter");
     let tool = selected.name();
     let name = formatter::display_name(tool);
     let mut custom = ide_sdk::apply::setting_path(&project.root, &tool_settings.path);
@@ -680,7 +1000,7 @@ pub async fn python_import_edits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ExternalFormatter::{Biome, Black, Oxfmt, Prettier, Ruff};
+    use ExternalFormatter::{Biome, Black, Dprint, Oxfmt, Prettier, Ruff};
     use ide_core::LanguageId;
     use ide_language::LanguageRegistry;
 
@@ -692,6 +1012,24 @@ mod tests {
     ) -> IdeResult<Option<ExternalFormatter>> {
         let language = LanguageRegistry::load(None).unwrap().get(&LanguageId::new(language));
         external_tool(forced, language.as_ref(), file, settings)
+    }
+
+    #[test]
+    fn mdx_follows_the_markdown_entry_of_saved_language_lists() {
+        // Saved before MDX had its own language: the whole list, with no `mdx` in it.
+        let old: ide_core::settings::Settings = serde_json::from_str(
+            r#"{"languages":{"prettier":{"languages":["markdown","css"]},"oxfmt":{"languages":["css"]}}}"#,
+        )
+        .unwrap();
+        let file = Path::new("/project/docs/intro.mdx");
+        assert_eq!(tool(None, "mdx", file, &old.languages).unwrap(), Some(Prettier));
+        let mut no_markdown = old.languages.clone();
+        no_markdown.prettier.languages.retain(|l| l != "markdown");
+        assert_eq!(tool(None, "mdx", file, &no_markdown).unwrap(), None);
+        let mut oxfmt = old.languages.clone();
+        oxfmt.oxfmt.languages.push("markdown".into());
+        oxfmt.oxfmt.prefer = true;
+        assert_eq!(tool(None, "mdx", file, &oxfmt).unwrap(), Some(Oxfmt));
     }
 
     #[test]
@@ -899,6 +1237,90 @@ mod tests {
     }
 
     #[test]
+    fn a_dprint_configuration_or_dependency_in_the_project_marks_a_dprint_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home/project");
+        let file = root.join("web/src/app.ts");
+        assert!(!dprint_project(&file, &root));
+        for marker in DPRINT_MARKERS {
+            let path = root.join("web").join(marker);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+            assert!(dprint_project(&file, &root), "{marker}");
+            assert!(!dprint_project(&root.join("api/main.ts"), &root), "{marker}");
+            // A file outside the project is not below the project's dprint.
+            assert!(!dprint_project(&dir.path().join("elsewhere/web/src/app.ts"), &root), "{marker}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        // dprint installed above the project (a stray `~/node_modules/dprint`) doesn't count.
+        let stray = dir.path().join("home/node_modules/dprint/package.json");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        std::fs::write(&stray, "{}").unwrap();
+        std::fs::write(dir.path().join("home/dprint.json"), "{}").unwrap();
+        assert!(!dprint_project(&file, &root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dprint_coverage_comes_from_editor_info_cached_per_configuration() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let config = root.join("dprint.json");
+        std::fs::write(&config, "{}").unwrap();
+        // Shell builtins only: the command runs with the tools' empty PATH.
+        let info = r#"{"plugins":[{"fileExtensions":["ts"],"fileNames":["Dockerfile"]}]}"#;
+        let fake = root.join("fake-dprint");
+        let script = format!(
+            "#!/bin/sh\necho run >> \"$0.runs\"\n[ -f fail ] && {{ echo 'bad config' >&2; exit 1; }}\nprintf '%s' '{info}'\n"
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = Tools::with_paths(root.join("tools"), Default::default(), ide_tools::platform::Platform::current());
+        let runs = || std::fs::read_to_string(root.join("fake-dprint.runs")).unwrap_or_default().lines().count();
+        let covers = |file: &str, retry| dprint_covers(&tools, Some(&fake), &root.join(file), root, retry);
+
+        assert!(covers("src/app.ts", false).unwrap());
+        assert!(covers("src/Dockerfile", false).unwrap());
+        // Not covered: the usual formatter takes the file.
+        assert!(!covers("src/main.py", false).unwrap());
+        assert_eq!(runs(), 1);
+
+        // A changed configuration is read again, and its error is dprint's.
+        std::fs::write(root.join("src/fail"), "").unwrap();
+        let later = std::fs::metadata(&config).unwrap().modified().unwrap() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&config).unwrap().set_modified(later).unwrap();
+        let error = covers("src/app.ts", false).unwrap_err();
+        assert!(error.message.contains("bad config"), "{}", error.message);
+        assert_eq!(error.data, Some(ide_core::error::ErrorData::Tool { tool: "dprint".into(), missing: false }));
+        assert_eq!(runs(), 2);
+        // The failure is remembered (an offline download would time out again), unless retried.
+        assert!(covers("src/app.ts", false).is_err());
+        assert_eq!(runs(), 2);
+        std::fs::remove_file(root.join("src/fail")).unwrap();
+        assert!(covers("src/app.ts", true).unwrap());
+        assert_eq!(runs(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dprint_without_a_project_configuration_runs_once_per_project() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        let fake = root.join("fake-dprint");
+        std::fs::write(&fake, "#!/bin/sh\necho run >> \"$0.runs\"\nprintf '%s' '{\"plugins\":[]}'\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = Tools::with_paths(root.join("tools"), Default::default(), ide_tools::platform::Platform::current());
+        for file in ["a/x.ts", "a/b/y.ts", "z.ts"] {
+            assert!(!dprint_covers(&tools, Some(&fake), &root.join(file), root, false).unwrap());
+        }
+        assert_eq!(std::fs::read_to_string(root.join("fake-dprint.runs")).unwrap().lines().count(), 1);
+    }
+
+    #[test]
     fn biome_config_or_dependency_selects_biome_for_its_languages() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -962,6 +1384,110 @@ mod tests {
         settings.oxfmt.prefer = true;
         settings.oxfmt.languages.clear();
         assert_eq!(tool(None, "typescript", file, &settings).unwrap(), None);
+    }
+
+    #[test]
+    fn a_project_configuration_of_the_formatter_wins_over_the_language_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a/src")).unwrap();
+        std::fs::create_dir_all(root.join("b/src")).unwrap();
+        std::fs::create_dir_all(root.join("c/src")).unwrap();
+        std::fs::write(root.join("a/.prettierrc.json"), "{}").unwrap();
+        std::fs::write(root.join("b/package.json"), r#"{ "prettier": { "semi": false } }"#).unwrap();
+        std::fs::write(root.join("c/package.json"), r#"{ "name": "c" }"#).unwrap();
+        std::fs::write(root.join("c/biome.json"), "{}").unwrap();
+        assert!(project_configured(Prettier, &root.join("a/src/app.ts")));
+        assert!(project_configured(Prettier, &root.join("b/src/app.ts")));
+        assert!(!project_configured(Prettier, &root.join("c/src/app.ts")));
+        assert!(project_configured(Biome, &root.join("c/src/app.ts")));
+        assert!(!project_configured(Oxfmt, &root.join("c/src/app.ts")));
+        std::fs::write(root.join("c/.oxfmtrc.json"), "{}").unwrap();
+        assert!(project_configured(Oxfmt, &root.join("c/src/app.ts")));
+    }
+
+    #[test]
+    fn a_cell_is_formatted_as_python_rather_than_as_notebook_json() {
+        // Ruff reads the extension of `--stdin-filename` to decide what the text is; `.ipynb`
+        // made it expect notebook JSON and fail on the cell's source.
+        assert_eq!(cell_script_path(Path::new("/p/notebooks/a.ipynb")), Path::new("/p/notebooks/a.py"));
+        assert_eq!(cell_script_path(Path::new("/p/a.b.ipynb")), Path::new("/p/a.b.py"));
+    }
+
+    #[test]
+    fn only_the_typescript_server_languages_give_way_to_an_installed_project_formatter() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".prettierrc"), "{}").unwrap();
+        let file = |name: &str| dir.path().join(name);
+        for language in ["typescript", "typescriptreact", "javascript", "javascriptreact"] {
+            assert!(project_takes_over(Prettier, language, &file("a.ts"), || true), "{language}");
+        }
+        for language in ["json", "css", "html", "yaml", "markdown", "vue"] {
+            assert!(!project_takes_over(Prettier, language, &file("a.json"), || true), "{language}");
+        }
+        // Configured but not installed yet (before `npm install`): the language server formats.
+        assert!(!project_takes_over(Prettier, "typescript", &file("a.ts"), || false));
+        // No configuration: the tool isn't even looked up.
+        assert!(!project_takes_over(Biome, "typescript", &file("a.ts"), || panic!("resolved")));
+    }
+
+    #[test]
+    fn format_on_save_keeps_running_when_the_project_formatter_takes_over() {
+        // Format on save formatted with the language server before; the tool that replaces it does too.
+        assert!(runs_on_save(Prettier, false, true, true));
+        assert!(!runs_on_save(Prettier, false, true, false));
+        assert!(runs_on_save(Black, false, false, true));
+        assert!(runs_on_save(Dprint, false, false, true));
+        // Selected by the settings, not taking over: only its own Run on save.
+        assert!(!runs_on_save(Prettier, false, false, true));
+        assert!(runs_on_save(Prettier, true, false, false));
+    }
+
+    #[test]
+    fn ruff_safe_fixes_on_save_are_opt_in_and_independent_of_formatting() {
+        let mut settings = Settings::default();
+        let python = LanguageId::new("python");
+        assert!(!ruff_fix_enabled(&python, true, &settings));
+        assert!(ruff_fix_enabled(&python, false, &settings), "commit fixes do not require the save option");
+        settings.editor.format_on_save = true;
+        settings.languages.ruff.run_on_save = true;
+        assert!(!ruff_fix_enabled(&python, true, &settings));
+        settings.languages.ruff.fix_on_save = true;
+        assert!(ruff_fix_enabled(&python, true, &settings));
+        assert!(!ruff_fix_enabled(&LanguageId::new("typescript"), true, &settings));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ruff_safe_fixes_use_unsaved_text_and_leave_the_file_on_disk_alone() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("main.py");
+        std::fs::write(&file, "on disk\n").unwrap();
+        let fake = root.join("ruff");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nwhile IFS= read -r line || [ -n \"$line\" ]; do\n  if [ \"$line\" = 'import os' ]; then printf 'import sys\\n'; else printf '%s\\n' \"$line\"; fi\ndone\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = Tools::with_paths(root.join("tools"), OsString::new(), ide_tools::platform::Platform::current());
+        let mut settings = Settings::default();
+        settings.languages.ruff.path = fake.to_string_lossy().into_owned();
+        let python = LanguageId::new("python");
+        let unsaved = "import os\nprint(os.name)\n";
+
+        assert!(ruff_fix_edits(&tools, &settings, root, &file, &python, unsaved, true).unwrap().is_empty());
+        assert!(!root.join("ruff.args").exists());
+        settings.languages.ruff.fix_on_save = true;
+        let edits = ruff_fix_edits(&tools, &settings, root, &file, &python, unsaved, true).unwrap();
+        assert_eq!(after(unsaved, &edits), "import sys\nprint(os.name)\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "on disk\n");
+        let args = std::fs::read_to_string(root.join("ruff.args")).unwrap();
+        assert!(args.starts_with("check\n--fix-only\n--force-exclude\n--stdin-filename\n"), "{args}");
+        assert!(args.ends_with(&format!("{}\n-\n", file.display())), "{args}");
     }
 
     #[test]
@@ -1049,6 +1575,26 @@ mod tests {
     }
 
     const ALIGN: PhpAlignment = PhpAlignment { key_value_pairs: true, assignments: true };
+
+    #[test]
+    fn range_formatting_changes_only_the_selected_lines() {
+        // Intelephense answers a range request for lines 2-3 with edits across the file (#6055).
+        let text = "<?php\nf(\"a\");\n$x  = 1;\n$y  = 2;\nf(\"b\");\n";
+        let formatted = "<?php\nf('a');\n$x = 1;\n$y = 2;\nf('b');\n";
+        let whole = vec![TextEdit { range: Range::new(Pos::new(0, 0), Pos::new(5, 0)), new_text: formatted.into() }];
+        let edits = minimal_edits(text, whole);
+        let selected = Range::new(Pos::new(2, 0), Pos::new(3, 8));
+        assert_eq!(
+            after(text, &within_lines(text, edits.clone(), selected)),
+            "<?php\nf(\"a\");\n$x = 1;\n$y = 2;\nf(\"b\");\n"
+        );
+        // Selected up to the start of line 4: line 4 stays as it is.
+        let to_line_start = Range::new(Pos::new(2, 3), Pos::new(3, 0));
+        assert_eq!(
+            after(text, &within_lines(text, edits, to_line_start)),
+            "<?php\nf(\"a\");\n$x = 1;\n$y  = 2;\nf(\"b\");\n"
+        );
+    }
 
     #[test]
     fn a_whole_file_edit_becomes_one_edit_per_changed_region() {

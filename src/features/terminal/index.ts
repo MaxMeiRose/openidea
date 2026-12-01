@@ -30,7 +30,9 @@ import {
   cliEditorPayload,
   moveEditorToTerminal,
   moveTerminalToEditor,
+  openNewTerminalInEditor,
   splitCliTab,
+  useClis,
 } from "./cli";
 import { installTerminalKeys } from "./keys";
 import { loadTerminalRuntime, terminalRuntime } from "./loader";
@@ -169,6 +171,7 @@ export function activate(): () => void {
       keepAlive: true,
       singleton: true,
       splitInput: splitCliTab,
+      canNavigate: (input, open) => open || !!useClis.getState().sessions[input.key],
       onClose: (input) => terminalRuntime()?.disposeCli(input.key),
       isBusy: (input) => terminalRuntime()?.cliBusy(input.key) ?? false,
     }),
@@ -216,6 +219,18 @@ export function activate(): () => void {
         // ⌘T is VCS Update elsewhere; in the terminal it opens a tab, as in IDEA.
         keyWhen: "terminalFocus",
         run: () => openNewTab(),
+      },
+      {
+        id: "terminal.newInEditor",
+        title: "New Terminal Tab in Editor",
+        description: "Opens a new terminal session as a tab in the editor area.",
+        category: "Terminal",
+        icon: "plus",
+        when: "projectOpen",
+        keywords: ["shell", "console", "editor", "cli"],
+        // Shortcuts run anywhere outside the Terminal tool window (and popups), so a key like ⌘T can be shared with New Terminal Tab.
+        keyWhen: "!terminalFocus && activeToolWindow != 'terminal' && !popupOpen",
+        run: ({ arg }) => openNewTerminalInEditor(typeof arg === "string" && arg ? arg : undefined),
       },
       {
         id: "terminal.newPredefinedSession",
@@ -278,14 +293,16 @@ export function activate(): () => void {
       {
         id: "terminal.runCommand",
         title: "Run Command in Terminal",
-        description: "Opens a terminal tab running `{ program, args, name?, cwd? }` instead of the shell.",
+        description:
+          "Opens a terminal tab running `{ program, args, name?, cwd?, keepOpen? }` instead of the shell. " +
+          "`keepOpen`: the tab stays when the program ends.",
         category: "Terminal",
         icon: "terminal",
         when: "projectOpen",
         hidden: true,
         run: async ({ arg }) => {
           const a = arg as
-            | { program?: unknown; args?: unknown; name?: unknown; cwd?: unknown; spawn?: unknown }
+            | { program?: unknown; args?: unknown; name?: unknown; cwd?: unknown; spawn?: unknown; keepOpen?: unknown }
             | undefined;
           const spawn =
             typeof a?.spawn === "function" ? (a.spawn as NonNullable<SessionOptions["command"]>["spawn"]) : undefined;
@@ -295,7 +312,12 @@ export function activate(): () => void {
           if (!cwd) return;
           const rt = await loadTerminalRuntime();
           const program = typeof a.program === "string" ? a.program : "";
-          rt.newTab(cwd, typeof a.name === "string" && a.name ? a.name : undefined, { program, args, spawn });
+          rt.newTab(cwd, typeof a.name === "string" && a.name ? a.name : undefined, {
+            program,
+            args,
+            spawn,
+            keepOpen: a.keepOpen === true,
+          });
           toolWindowService().show(WINDOW, true);
           focusActiveSoon();
         },
@@ -357,6 +379,23 @@ export function activate(): () => void {
           if (!rt?.activeSession()) return;
           toolWindowService().show(WINDOW);
           rt.openTerminalFind();
+        },
+      },
+      {
+        id: "terminal.runHighlightedCommand",
+        title: "Run Highlighted Command Using IDE",
+        category: "Terminal",
+        icon: "run",
+        when: "terminalFocus",
+        // Its key is left to the shell unless a recognised command is typed (set by keys.ts).
+        keyWhen: "terminalCommandRecognised",
+        keywords: ["smart command", "run anything", "pytest", "npm run"],
+        // Settings › Tools › Terminal › Run commands using IDE.
+        run: () => {
+          const rt = terminalRuntime();
+          const focused = document.activeElement;
+          const s = rt && (rt.sessionFromElement(focused) ?? rt.cliSessionFromElement(focused) ?? rt.activeSession());
+          void s?.runTypedCommand();
         },
       },
       {

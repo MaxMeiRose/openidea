@@ -169,6 +169,7 @@ fn signed(
         name: "Hello".into(),
         version: version.into(),
         description: String::new(),
+        description_locales: Default::default(),
         authors: vec![],
         publisher: publisher.into(),
         download: out.file_name().unwrap().to_string_lossy().into_owned(),
@@ -179,6 +180,7 @@ fn signed(
         icon: None,
         homepage: None,
         notes: None,
+        notes_locales: Default::default(),
         downloads: None,
         featured: false,
         suggest: vec![],
@@ -211,7 +213,7 @@ fn write_index(
 
 /// The download sources setting with `mirror` as the GitHub proxy prefix (Tools › Download sources).
 fn download_sources(mirror: &str) -> ide_core::settings::ToolDownloadSettings {
-    ide_core::settings::ToolDownloadSettings { github_mirror: mirror.into() }
+    ide_core::settings::ToolDownloadSettings { github_mirror: mirror.into(), ..Default::default() }
 }
 
 /// Security audit lead 5: an index entry's id and version name the download file,

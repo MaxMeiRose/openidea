@@ -379,6 +379,23 @@ fn binary_and_huge_files_are_listed_without_symbols() {
 }
 
 #[test]
+fn binary_files_are_classified_from_their_head_and_text_is_read_past_it() {
+    let fx = Fixture::new(&[("img/logo.rs", "")]);
+    let mut binary = b"fn head() {}\0".to_vec();
+    binary.extend(std::iter::repeat_n(b'x', 64 * 1024));
+    std::fs::write(fx.root.join("img/logo.rs"), &binary).unwrap();
+    let long = format!("{}fn past_the_sniff() {{}}\n", "// pad\n".repeat(2000));
+    assert!(long.len() > 8192);
+    fx.write("src/long.rs", &long);
+    let idx = fx.open();
+    assert_eq!(symbols(&idx, "past_the_sniff", SymbolFilter::All), vec!["past_the_sniff"]);
+    assert!(symbols(&idx, "head", SymbolFilter::All).is_empty());
+    let data = idx.shared.data.read();
+    let logo = data.files.iter().flatten().find(|entry| entry.rel.as_ref() == "img/logo.rs").unwrap();
+    assert_eq!(logo.hash, [0; 32], "a binary file is not read whole to be hashed");
+}
+
+#[test]
 fn go_to_file_finds_ignored_files_but_not_their_symbols() {
     let fx = Fixture::new(&[
         (".gitignore", ".env\n*.local.ts\ndist/\n"),
@@ -659,6 +676,37 @@ fn css_selectors_are_found_by_exact_name() {
 }
 
 #[test]
+fn css_custom_properties_are_listed_with_their_values_and_follow_edits() {
+    let f = Fixture::new(&[
+        ("theme/light.css", ":root {\n  --bg: #fff;\n  --gap:\n    4px  8px;\n}\n"),
+        ("theme/dark.scss", "[data-theme=dark] { .x { --bg: rgb(0 0 0) !important; } }\n"),
+        ("theme/extra.less", ".a { --ring: var(--bg); color: red; }\n"),
+    ]);
+    let idx = f.open();
+    let vars = |idx: &ProjectIndex| -> Vec<(String, String, Option<String>)> {
+        idx.symbols_prefixed("--", SymbolKind::Variable, 100)
+            .into_iter()
+            .map(|m| (m.rel_path, m.name, m.container))
+            .collect()
+    };
+    assert_eq!(
+        vars(&idx),
+        vec![
+            ("theme/dark.scss".into(), "--bg".into(), Some("rgb(0 0 0) !important".into())),
+            ("theme/extra.less".into(), "--ring".into(), Some("var(--bg)".into())),
+            ("theme/light.css".into(), "--bg".into(), Some("#fff".into())),
+            ("theme/light.css".into(), "--gap".into(), Some("4px 8px".into())),
+        ]
+    );
+    let light = f.root.join("theme/light.css");
+    std::fs::write(&light, ":root { --fg: #222; }\n").unwrap();
+    idx.update(std::slice::from_ref(&light), &[]);
+    assert!(idx.wait_idle(WAIT));
+    let names: Vec<String> = vars(&idx).into_iter().filter(|v| v.0 == "theme/light.css").map(|v| v.1).collect();
+    assert_eq!(names, vec!["--fg".to_string()]);
+}
+
+#[test]
 fn symbols_named_within_keeps_out_of_root_matches_from_evicting_a_root() {
     let f = Fixture::new(&[
         ("a/w.rs", "struct Decoder;\nstruct Decoder;\n"),
@@ -847,15 +895,19 @@ fn workspace_scope_excludes_state_from_scans_updates_and_cached_results() {
 }
 
 #[test]
-fn plugin_inventory_respects_excludes_and_symbols_require_matching_text() {
+fn plugin_inventory_respects_excludes_and_ignores_and_symbols_require_matching_text() {
     let java = "package demo; interface UserMapper { void find(); }";
     let f = Fixture::new(&[
         ("src/UserMapper.java", java),
         ("src/mapper.xml", "<mapper/>"),
         ("target/Generated.java", "class Generated {}"),
         ("other.txt", "ignored"),
+        (".gitignore", "gen/\n"),
+        ("gen/Ignored.java", "class Ignored {}"),
     ]);
     let index = f.open();
+    // Go to File lists the git-ignored file; plugin navigation leaves it out.
+    assert_eq!(files(&index, "Ignored"), ["gen/Ignored.java"]);
     let paths = index.files_with_extensions(&["java".into(), "xml".into()], 100);
     assert_eq!(paths.len(), 2);
     assert!(paths.iter().all(|p| p.starts_with(f.root.join("src"))));

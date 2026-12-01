@@ -148,6 +148,11 @@ export interface EditorKindContribution {
   /** Small marker rendered in the tab's trailing slot (a status dot for live state). */
   trailing?: (input: EditorInput) => ReactNode;
   /**
+   * CSS colour tinting the tab, for kinds that are not files and so have no path for
+   * `setFileDecorations` to hang a decoration on (a table shows its data source's colour).
+   */
+  tabTint?: (input: EditorInput) => string | undefined;
+  /**
    * Its tabs are saved with the editor session and reopened with the project (their
    * `data` must be plain JSON). The editor closes tabs whose target is gone itself.
    */
@@ -166,12 +171,22 @@ export interface EditorKindContribution {
    * `splitInput`, or moves the tab instead.
    */
   singleton?: boolean;
+  /**
+   * A preview tab its opener asks for is granted even with Opening Policy › Enable preview tab
+   * off, so stepping through a change set's diffs reuses one tab. Pinned or kept tabs stay.
+   */
+  reusesPreviewTab?: boolean;
   /** Fresh input opened when splitting a `singleton` tab (e.g. a new shell in the same cwd). */
   splitInput?(input: EditorInput): EditorInput | Promise<EditorInput | null> | null;
   /** Last tab showing this input closed (including split tabs and tab-limit eviction). */
   onClose?(input: EditorInput): void;
   /** The input that shows this tab where it is now when Back returns to it, e.g. a diff at its caret. */
   navigationInput?(input: EditorInput): EditorInput;
+  /**
+   * Whether Back/Forward can still navigate to this input (`open`: a tab with its key is open).
+   * Defaults to true; return false to skip deleted tasks or closed ephemeral sessions.
+   */
+  canNavigate?(input: EditorInput, open: boolean): boolean;
   /**
    * "Open in New Window" on its tabs: moves the tab to a lightweight window of this project
    * (`EditorService.openInWindow`) with whatever state it carries. False when it stayed here.
@@ -232,6 +247,18 @@ export const useEditorTabTitles = create<{ revision: number }>(() => ({ revision
 /** An editor kind's tab title may have changed outside the tab state (e.g. a renamed agent task). */
 export function notifyTabTitlesChanged() {
   useEditorTabTitles.setState((s) => ({ revision: s.revision + 1 }));
+}
+
+/**
+ * Bumped by `notifyTabTintsChanged`; tabs whose kind supplies `tabTint` re-render. The tint
+ * lives in the kind's own store (a data source's colour), not in the contributions state, so
+ * nothing else would tell the tab row it changed.
+ */
+export const useEditorTabTints = create<{ revision: number }>(() => ({ revision: 0 }));
+
+/** A `tabTint` kind's colour may have changed (a data source's colour was edited). */
+export function notifyTabTintsChanged() {
+  useEditorTabTints.setState((s) => ({ revision: s.revision + 1 }));
 }
 
 /** Bumped by `notifyEditorDocumentChanged`; selectors reading `isDirty` re-run on it. */
@@ -309,6 +336,8 @@ export interface ServiceProviderContribution {
   /** Toolbar buttons for a selected node of this provider. */
   actions?(item: ServiceTreeItem): ServiceItemAction[];
   menu?(item: ServiceTreeItem): MenuItem[];
+  /** The service a node stands for, as other contributors see it (plugins' Services menus); null for groups. */
+  context?(item: ServiceTreeItem): ServiceContext | null;
   /** Double click / Enter. */
   activate?(item: ServiceTreeItem): void;
   /** Jump to Source (F4 / ⌘↓); a provider without it activates the node instead. */
@@ -329,6 +358,43 @@ export interface ServiceProviderContribution {
   addMenu?(): MenuItem[];
   /** Optional sibling display ordering; does not move services between groups. */
   reorder?: TreeReorder<ServiceTreeItem>;
+}
+
+/** A selected Services node as contributors outside its provider see it. */
+export interface ServiceContext {
+  /** The provider's id: `run`, `docker`. */
+  provider: string;
+  /** Stable within the provider: a run configuration's id, a container's id. */
+  id: string;
+  /** `spring-boot`, `application`, … (a run configuration's kind), `docker-container`. */
+  kind: string;
+  name: string;
+  running: boolean;
+  /** When a run configuration backs the service. */
+  runConfigurationId?: string;
+}
+
+/**
+ * Entries other features add to the Services tree's context menu and toolbar for the
+ * selected services (all of which have a {@link ServiceContext}).
+ */
+export interface ServiceSelectionContribution {
+  id: string;
+  menu?(services: ServiceContext[]): MenuItem[];
+  actions?(services: ServiceContext[]): ServiceItemAction[];
+}
+
+const serviceSelectionItems = new Map<string, ServiceSelectionContribution>();
+
+export function registerServiceSelectionItems(c: ServiceSelectionContribution): () => void {
+  serviceSelectionItems.set(c.id, c);
+  return () => {
+    if (serviceSelectionItems.get(c.id) === c) serviceSelectionItems.delete(c.id);
+  };
+}
+
+export function serviceSelectionContributions(): ServiceSelectionContribution[] {
+  return [...serviceSelectionItems.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
 export const useServiceProviders = create<{ providers: Map<string, ServiceProviderContribution> }>(() => ({
@@ -675,7 +741,10 @@ export async function openFileExternally(path: string): Promise<boolean> {
 export interface TextEditorWrapperContribution {
   keepAlive?: boolean;
   id: string;
+  /** Yields to any other wrapper matching the file (a plugin's editor for `*.diagram.svg`). */
+  fallback?: boolean;
   matches(path: string): boolean;
+  matchesVirtual?(uri: string): boolean;
   component: ComponentType<{ path: string; tabId: string; children: ReactNode; actionsInTabs?: boolean }>;
   /** Layout controls in the tab strip; the wrapper supplies a floating fallback when tabs are hidden. */
   tabActions?: ComponentType<{ path: string; tabId: string }>;
@@ -701,9 +770,15 @@ export function registerTextEditorWrapper(w: TextEditorWrapperContribution): () 
 export function textEditorWrapperFor(
   wrappers: ReadonlyMap<string, TextEditorWrapperContribution>,
   path: string,
+  virtual = false,
 ): TextEditorWrapperContribution | undefined {
-  for (const w of wrappers.values()) if (w.matches(path)) return w;
-  return undefined;
+  let fallback: TextEditorWrapperContribution | undefined;
+  for (const w of wrappers.values()) {
+    if (!(virtual ? w.matchesVirtual?.(path) : w.matches(path))) continue;
+    if (!w.fallback) return w;
+    fallback ??= w;
+  }
+  return fallback;
 }
 
 /**
@@ -803,6 +878,8 @@ export interface EditorService {
   activeCursor(): { doc: number; path: string; line: number; col: number; offset: number } | null;
   /** Save all dirty documents; rejects with the failures once every save was tried. */
   saveAll(opts?: { skipUntitled?: boolean }): Promise<void>;
+  /** Copies an open file's current buffer to `target`; null when `path` is not open in an editor. */
+  copyAs?(path: string, target: string): Promise<boolean | null>;
   /** Doc ids of untitled buffers with unsaved changes (they follow the window, not a project). */
   untitledDirtyDocumentIds?(): number[];
   /** Includes local edits not yet acknowledged by the backend. */
@@ -977,7 +1054,7 @@ function need<T>(s: T | undefined, name: string): T {
   return s;
 }
 
-export const provideEditorService = (s: EditorService) => void (services.editor = s);
+export const provideEditorService = (s: EditorService | undefined) => void (services.editor = s);
 export const provideToolWindowService = (s: ToolWindowService) => void (services.toolWindows = s);
 export const provideNotificationService = (s: NotificationService) => void (services.notifications = s);
 export const provideEmbeddedTerminal = (f: EmbeddedTerminalFactory | undefined) => void (services.embeddedTerminal = f);
@@ -1041,22 +1118,6 @@ export const maybeCommitService = (): CommitService | undefined => commitService
  * or references to files.
  */
 export type AgentContext = { kind: "block"; info: string; text: string } | { kind: "files"; paths: string[] };
-
-type DraftBlock = Extract<AgentContext, { kind: "block" }>;
-let appendDraftBlock: ((block: DraftBlock) => void) | undefined;
-
-/** Shows the current composer after appending context requested in another tool window. */
-export function provideAgentDraftAppender(append: (block: DraftBlock) => void): () => void {
-  appendDraftBlock = append;
-  return () => {
-    if (appendDraftBlock === append) appendDraftBlock = undefined;
-  };
-}
-export function appendAgentDraftBlock(block: DraftBlock): boolean {
-  if (!appendDraftBlock) return false;
-  appendDraftBlock(block);
-  return true;
-}
 
 export interface AgentContextSource {
   /** Typed after `@`. */
@@ -1216,6 +1277,9 @@ export interface FileDecoration {
   /** Display name and icon for a specialized file tab. The path still identifies the document. */
   tabTitle?: string;
   tabIcon?: string;
+  /** Display name and icon for a Project view row. The path still identifies the file or folder. */
+  label?: string;
+  icon?: string;
   /** Short badge text, e.g. a problem count. */
   badge?: string;
   tooltip?: string;
@@ -1448,6 +1512,8 @@ export interface ProjectViewRootEntry {
   icon: string;
   /** Folder whose contents the node lists (outside the project); omitted for a group of `children`. */
   path?: string;
+  /** `path` is a file: shown as a leaf (a project file under a solution group), not a folder listing. */
+  file?: boolean;
   /** Child nodes of a group node (one per SDK, then its library folders). */
   children?: readonly ProjectViewRootEntry[];
   /** Grey text after the label ("library root"). */
@@ -1635,6 +1701,10 @@ export function gitMenuItems({ paths, dirs, file, ignore, editorSelection }: Git
     action("github.createPullRequest"),
     action("github.checkoutPullRequest"),
     action("github.openInBrowser"),
+    // The editor menu shares its selection (no argument); the others, their files.
+    editorSelection ? action("github.createGist") : act("github.createGist"),
+    action("github.shareProject"),
+    action("github.actions.show"),
   ]);
   const items: (MenuItem | null)[] = [
     single && !dirs?.[0] ? act("vcs.commit", "Commit File…") : act("vcs.commit", "Commit…"),
@@ -1772,6 +1842,13 @@ export interface RunExecutorContribution {
   supports(config: RunConfig): boolean;
   /** Plans the launch; null when it can't run (the executor has said why). */
   prepare(config: RunConfig): Promise<ExecutorLaunch | null>;
+  /**
+   * The launch starts under the debugger (a plugin's "Debug with …"): no Run before-launch
+   * pass of its own, and `finished` / `beforeStop` are not called.
+   */
+  debug?: boolean;
+  /** `prepare` handles a configuration on a run target itself (no container check before it). */
+  checksTarget?: boolean;
 }
 
 export const useRunExecutors = create<{ executors: Map<string, RunExecutorContribution> }>(() => ({
@@ -1813,14 +1890,22 @@ export interface RunConfigTypeField {
   rows?: number;
   placeholder?: string;
   options?: ReadonlyArray<{ value: string; label: string; detail?: string }>;
-  /** A `select`'s further options, read when the form shows it (installed JDKs, build modules). */
-  loadOptions?(): Promise<ReadonlyArray<{ value: string; label: string; detail?: string }>>;
+  /**
+   * A `select`'s further options, read when the form shows it and when its value changes
+   * (installed JDKs, build modules); `value` is the current one.
+   */
+  loadOptions?(value: string): Promise<ReadonlyArray<{ value: string; label: string; detail?: string }>>;
   /** Values offered while typing (e.g. the scripts of detected configurations). */
   suggestions?(configs: readonly RunConfig[], params: Readonly<Record<string, string>>): string[];
   required?: boolean;
   visible?(params: Readonly<Record<string, string>>): boolean;
-  /** An `output` field's text. */
+  /**
+   * An `output` field's text; for a `select`, the value it shows when that is worked out
+   * from other params (with `set` writing them back).
+   */
   value?(params: Readonly<Record<string, string>>): string;
+  /** The params after choosing `value`, for a field that stands for other params (see `value`). */
+  set?(value: string, params: Readonly<Record<string, string>>): Record<string, string>;
   /** Why a non-empty value is invalid, or null. */
   validate?(value: string, params: Readonly<Record<string, string>>): string | null;
   /** Shown under the control. */
@@ -1843,10 +1928,15 @@ export interface RunConfigTypeContribution {
   /**
    * What is launched for `params`; null when the type runs no process itself (Compound).
    * `stop`: a shell command line run on Stop before the process is signalled (`docker stop …`).
+   * `setEnv`: environment variables the params set (`FLASK_APP`); `null` removes one they set before.
    */
-  commandLine(
-    params: Readonly<Record<string, string>>,
-  ): { command: string; args: string[]; cwd?: string | null; stop?: string | null } | null;
+  commandLine(params: Readonly<Record<string, string>>): {
+    command: string;
+    args: string[];
+    cwd?: string | null;
+    stop?: string | null;
+    setEnv?: Readonly<Record<string, string | null>>;
+  } | null;
   /** Params that reproduce a configuration made elsewhere (detection, older files); null when it doesn't fit. */
   paramsFrom?(config: RunConfig): Record<string, string> | null;
   /** The type's fields set the working directory (no separate field). */
@@ -1855,6 +1945,12 @@ export interface RunConfigTypeContribution {
   terminal?: boolean;
   /** Adjusts what is launched right before it starts (e.g. the environment selecting a Docker daemon). */
   prepareLaunch?(config: RunConfig): Promise<RunConfig>;
+  /**
+   * Completes a configuration imported from another IDE's files (e.g. a server name resolved
+   * to this machine's connection); `unmapped`: what it could not carry over, reported with the
+   * import's ignored settings.
+   */
+  prepareImport?(config: RunConfig): Promise<{ config: RunConfig; unmapped?: string[] }>;
   /**
    * Only Debug applies: the configuration attaches a debugger and launches no process
    * (Remote JVM Debug, Go Remote). `commandLine` returns null.
@@ -1938,14 +2034,17 @@ export function runUndoHandlers(command: "undo" | "redo", focused: Element): boo
   return [...undoHandlers].reverse().some((h) => h(command, focused));
 }
 
-/** Registers `nav` (the latest render's) for `toolWindow` while the calling view is mounted. */
-export function useOccurrenceNavigator(toolWindow: string, nav: OccurrenceNavigator["go"]) {
+/** Registers `nav` (the latest render's) for `toolWindow` (none when `null`) while the calling view is mounted. */
+export function useOccurrenceNavigator(toolWindow: string | null, nav: OccurrenceNavigator["go"]) {
   const latest = useRef(nav);
   useEffect(() => {
     latest.current = nav;
   });
   useEffect(
-    () => registerOccurrenceNavigator(toolWindow, { go: (dir, focus) => latest.current(dir, focus) }),
+    () =>
+      toolWindow
+        ? registerOccurrenceNavigator(toolWindow, { go: (dir, focus) => latest.current(dir, focus) })
+        : undefined,
     [toolWindow],
   );
 }
@@ -2051,6 +2150,16 @@ export interface RunAnythingItem {
   run(): void | Promise<void>;
 }
 
+/**
+ * Where a terminal command line was typed: its shell's folder, `PATH` and Python environment
+ * (`VIRTUAL_ENV` / `CONDA_PREFIX`), as shell integration reports them at each prompt.
+ */
+export interface TerminalCommandContext {
+  /** Absolute. */
+  cwd: string;
+  env: Readonly<Record<string, string>>;
+}
+
 export interface RunAnythingProvider {
   id: string;
   /** Group heading, e.g. "Run Configurations". */
@@ -2059,13 +2168,23 @@ export interface RunAnythingProvider {
   order?: number;
   /** Matching entries for the field's text (cheap, synchronous). */
   items(query: string): RunAnythingItem[];
-  /** Runs `line` when it belongs to this provider (`mvn clean`); false leaves it to the next one. */
-  execute?(line: string): boolean | Promise<boolean>;
+  /**
+   * Runs `line` when it belongs to this provider (`mvn clean`); false leaves it to the next one.
+   * `terminal` is given for a line typed in the terminal: it runs as the shell would run it there.
+   */
+  execute?(line: string, terminal?: TerminalCommandContext): boolean | Promise<boolean>;
   /**
    * Whether `execute` runs `line` as a command this provider recognizes (cheap,
-   * synchronous): Markdown offers run icons for such lines in code blocks.
+   * synchronous): Markdown offers run icons for such lines in code blocks, and the
+   * terminal highlights them to run with the IDE. A provider that cannot run a
+   * terminal's line from its folder declines it.
    */
-  accepts?(line: string): boolean;
+  accepts?(line: string, terminal?: TerminalCommandContext): boolean;
+  /**
+   * For providers whose entries arrive later (a plugin's answer): `listener` is called when
+   * `items` would return something new, so the open popup asks again. Returns the unsubscribe.
+   */
+  subscribe?(listener: () => void): () => void;
 }
 
 const runAnythingProviders = new Map<string, RunAnythingProvider>();
@@ -2258,6 +2377,33 @@ export async function runningProcesses(): Promise<RunningProcess[]> {
     seen.add(p.name);
     return true;
   });
+}
+
+export interface RunningAgentTask {
+  id: string;
+  title: string;
+}
+
+export interface RunningAgentTasksProvider {
+  running(): RunningAgentTask[] | Promise<RunningAgentTask[]>;
+  setAutoResumeOnce(ids: string[], enabled: boolean): Promise<void>;
+}
+
+let runningAgentTasksProvider: RunningAgentTasksProvider | null = null;
+
+export function registerRunningAgentTasksProvider(p: RunningAgentTasksProvider): () => void {
+  runningAgentTasksProvider = p;
+  return () => {
+    if (runningAgentTasksProvider === p) runningAgentTasksProvider = null;
+  };
+}
+
+export async function runningAgentTasks(): Promise<RunningAgentTask[]> {
+  return (await runningAgentTasksProvider?.running()) ?? [];
+}
+
+export async function setAgentAutoResumeOnce(ids: string[], enabled: boolean): Promise<void> {
+  await runningAgentTasksProvider?.setAutoResumeOnce(ids, enabled);
 }
 
 // ---------------------------------------------------------------------------

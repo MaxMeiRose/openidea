@@ -52,6 +52,8 @@ pub struct Settings {
     /// Per language server, by name (`rust-analyzer`): launch and protocol
     /// options on top of the language definition, or a server defined here.
     pub language_servers: BTreeMap<String, LanguageServerSettings>,
+    /// Languages & Frameworks › JSON Schema Mappings: schemas for JSON and YAML files.
+    pub json_schemas: Vec<JsonSchemaMapping>,
     /// Tools › Download sources: a mirror prefix for the release archives the installer fetches.
     pub tool_downloads: ToolDownloadSettings,
     /// Editor › Inspections profiles.
@@ -78,6 +80,8 @@ pub struct Settings {
     pub file_colors: FileColorSettings,
     /// Database › Query Execution, Languages & Frameworks › SQL Resolution Scopes.
     pub database: DatabaseSettings,
+    /// Settings › Settings Sync (global only, never synced itself).
+    pub settings_sync: SettingsSyncSettings,
     /// Plugin settings (`[contributes.settings]`): plugin id → its values by key.
     #[specta(type = BTreeMap<String, BTreeMap<String, specta_typescript::Unknown>>)]
     pub plugins: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
@@ -99,6 +103,20 @@ pub struct AgentSettings {
     pub smooth_text: bool,
     /// Conversations and the composer expand to the full width of the pane instead of staying in a centred column.
     pub fit_window_width: bool,
+    /// Chat text follows the interface font (Appearance › Use custom font).
+    pub chat_use_ui_font: bool,
+    /// Chat text family when it does not follow the interface font.
+    pub chat_font_family: String,
+    /// Covers characters the chat font lacks.
+    pub chat_font_fallback: String,
+    pub chat_font_size: u32,
+    /// Code in chat follows the built-in code font.
+    pub code_use_default_font: bool,
+    /// Code family when it does not follow the built-in code font.
+    pub code_font_family: String,
+    /// Covers characters the code font lacks.
+    pub code_font_fallback: String,
+    pub code_font_size: u32,
     #[serde(deserialize_with = "or_default")]
     #[specta(type = ThinkingDisplay)]
     pub thinking: ThinkingDisplay,
@@ -120,6 +138,19 @@ pub struct AgentSettings {
     #[serde(deserialize_with = "or_default")]
     #[specta(type = NewTaskApprovals)]
     pub new_task_approvals: NewTaskApprovals,
+    /// How long an in-flight turn hit by a transient network outage waits and probes for
+    /// connectivity before degrading to a manual Resume prompt.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = NetworkRetryWindow)]
+    pub network_retry_window: NetworkRetryWindow,
+    /// What opening a project does with tasks interrupted when OpenIDEA closed or restarted.
+    /// User settings only.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = ResumeInterruptedPolicy)]
+    pub resume_interrupted: ResumeInterruptedPolicy,
+    /// Warn before closing a local window whose project still has running agent tasks.
+    /// User settings only.
+    pub confirm_terminate_on_close: bool,
     /// Settings new tasks of an agent start with: agent id → option id → value.
     #[serde(deserialize_with = "agent_defaults")]
     #[specta(type = BTreeMap<String, BTreeMap<String, String>>)]
@@ -134,6 +165,11 @@ pub struct AgentSettings {
     #[serde(deserialize_with = "or_default")]
     #[specta(type = BTreeMap<String, AgentSkillPolicy>)]
     pub skills: BTreeMap<String, AgentSkillPolicy>,
+    /// Agent memory policies (`[agents.memory]`): cross-session auto-memory mode, built-in
+    /// MCP memory bridge, and per-entry modes; tracked files on disk are never modified.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AgentMemorySettings)]
+    pub memory: AgentMemorySettings,
 }
 
 impl Default for AgentSettings {
@@ -145,15 +181,27 @@ impl Default for AgentSettings {
             show_cost: false,
             smooth_text: true,
             fit_window_width: false,
+            chat_use_ui_font: true,
+            chat_font_family: "Inter".into(),
+            chat_font_fallback: String::new(),
+            chat_font_size: 13,
+            code_use_default_font: true,
+            code_font_family: "JetBrains Mono".into(),
+            code_font_fallback: String::new(),
+            code_font_size: 13,
             thinking: ThinkingDisplay::Auto,
             tool_calls: ToolCallDisplay::Grouped,
             expand_tool_output: false,
             send_with: SendKey::Enter,
             while_running: WhileRunning::Queue,
             new_task_approvals: NewTaskApprovals::Bypass,
+            network_retry_window: NetworkRetryWindow::Hour1,
+            resume_interrupted: ResumeInterruptedPolicy::Ask,
+            confirm_terminate_on_close: true,
             defaults: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             skills: BTreeMap::new(),
+            memory: AgentMemorySettings::default(),
         }
     }
 }
@@ -235,6 +283,79 @@ impl Default for AgentSkillPolicy {
     fn default() -> Self {
         Self { mode: AgentSkillMode::Auto }
     }
+}
+
+/// How an agent instruction, rule, or memory entry may load (`[agents.memory.entries.<id>] mode = …`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentMemoryMode {
+    /// Load according to its native rules (always for instructions, matching files for path-scoped rules).
+    #[default]
+    Auto,
+    /// Force-load into every session regardless of path scoping.
+    Always,
+    /// Exclude from sessions where the harness supports it.
+    Off,
+}
+
+/// How an agent's automatic cross-session memory runs (`[agents.memory] autoMemory = …`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoMemoryMode {
+    /// Leave the agent's own configuration untouched.
+    #[default]
+    Inherit,
+    /// Read past memories and record new ones.
+    ReadWrite,
+    /// Read past memories without recording new ones.
+    ReadOnly,
+    /// Neither read nor record cross-session auto-memories.
+    Off,
+}
+
+/// One memory or instruction entry's policy in Settings › Agents › Memory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentMemoryEntryPolicy {
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AgentMemoryMode)]
+    pub mode: AgentMemoryMode,
+    /// Agent provider ids this entry applies to; empty means all agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+}
+
+impl Default for AgentMemoryEntryPolicy {
+    fn default() -> Self {
+        Self { mode: AgentMemoryMode::Auto, agents: Vec::new() }
+    }
+}
+
+/// Per-provider auto-memory policy (`[agents.memory.providers.<id>]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentProviderMemoryPolicy {
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AutoMemoryMode)]
+    pub auto_memory: AutoMemoryMode,
+}
+
+/// Agent memory settings (`[agents.memory]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentMemorySettings {
+    /// Default cross-session auto-memory policy across agents.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AutoMemoryMode)]
+    pub auto_memory: AutoMemoryMode,
+    /// Optional per-provider auto-memory overrides (`[agents.memory.providers.<provider>]`).
+    #[serde(deserialize_with = "or_default", skip_serializing_if = "BTreeMap::is_empty")]
+    #[specta(type = BTreeMap<String, AgentProviderMemoryPolicy>)]
+    pub providers: BTreeMap<String, AgentProviderMemoryPolicy>,
+    /// Per-entry modes (`[agents.memory.entries.<id>]`).
+    #[serde(deserialize_with = "or_default", skip_serializing_if = "BTreeMap::is_empty")]
+    #[specta(type = BTreeMap<String, AgentMemoryEntryPolicy>)]
+    pub entries: BTreeMap<String, AgentMemoryEntryPolicy>,
 }
 
 /// A hand-edited value these settings don't know reads as the default, rather than
@@ -338,6 +459,49 @@ pub enum NewTaskApprovals {
     Ask,
 }
 
+/// Default auto-retry window for transient network outages during an active agent turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub enum NetworkRetryWindow {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "15m")]
+    Minutes15,
+    #[default]
+    #[serde(rename = "1h")]
+    Hour1,
+    #[serde(rename = "4h")]
+    Hours4,
+    #[serde(rename = "24h")]
+    Hours24,
+}
+
+impl NetworkRetryWindow {
+    pub fn minutes(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Minutes15 => 15,
+            Self::Hour1 => 60,
+            Self::Hours4 => 240,
+            Self::Hours24 => 1440,
+        }
+    }
+}
+
+/// How interrupted agent tasks are handled when a project reopens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ResumeInterruptedPolicy {
+    /// Show Interrupted markers, banner and balloon; wait for the user to click Resume.
+    #[default]
+    Ask,
+    /// Auto-resume tasks interrupted by an IDE restart or backend upgrade within 15 minutes.
+    Restart,
+    /// Auto-resume tasks interrupted by close, quit or restart within the session recovery window.
+    Window,
+    /// Settle quietly to Ready with no Interrupted markers or balloons.
+    Off,
+}
+
 /// Which folders without an open window the MCP server still serves tools for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -417,10 +581,10 @@ impl Default for McpServerSettings {
     }
 }
 
-/// Tools › Download sources: a mirror the installer tries when `github.com` is slow or
-/// unreachable.
+/// Tools › Download sources: mirrors the installer tries, in order, when `github.com` is slow
+/// or unreachable.
 ///
-/// The mirror is a proxy prefix: the official URL is appended to it unchanged
+/// A mirror is a proxy prefix: the official URL is appended to it unchanged
 /// (`https://mirror.example/https://github.com/o/r/releases/download/…`), which is what the
 /// public GitHub proxies speak. Only `github.com` downloads are affected — those proxies
 /// hard-code that host, so Eclipse JDT LS and Open VSX keep their official addresses. Empty by
@@ -428,9 +592,57 @@ impl Default for McpServerSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ToolDownloadSettings {
-    /// Proxy prefix prepended to `https://github.com/…` archive addresses only; empty keeps
-    /// every download on its official host.
+    /// Proxy prefixes prepended to `https://github.com/…` archive addresses only, separated by
+    /// commas or whitespace and tried in order before the official host; empty keeps every
+    /// download on its official host.
     pub github_mirror: String,
+    /// Package registries only as configured (a company Nexus or Artifactory): npm and pnpm
+    /// installs and update checks never retry against the public npm registry, and the IDE
+    /// fetches nothing from public package registries itself (the JUnit Platform launcher from
+    /// Maven Central, dependency version completion from Maven Central, npm, PyPI and
+    /// crates.io). Off by default.
+    pub configured_registries_only: bool,
+}
+
+/// Settings › Settings Sync: the Git repository the IDE settings sync through, and what syncs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SettingsSyncSettings {
+    /// Clone URL (a secret GitHub Gist's works too, though anyone with its link can read it);
+    /// empty = sync off.
+    pub repository: String,
+    /// Sync on startup and after the settings change, besides Sync Now.
+    pub auto: bool,
+    pub appearance: bool,
+    /// Editor settings, color schemes, code style, inspections and spelling.
+    pub editor: bool,
+    pub keymaps: bool,
+    /// Every other setting that is not machine-specific.
+    pub other: bool,
+    /// Live, file and postfix templates.
+    pub templates: bool,
+    pub macros: bool,
+    /// Tool window layouts and view options.
+    pub ui: bool,
+    /// The list of installed plugins: missing ones are offered, never installed or removed.
+    pub plugins: bool,
+}
+
+impl Default for SettingsSyncSettings {
+    fn default() -> Self {
+        Self {
+            repository: String::new(),
+            auto: true,
+            appearance: true,
+            editor: true,
+            keymaps: true,
+            other: true,
+            templates: true,
+            macros: true,
+            ui: true,
+            plugins: true,
+        }
+    }
 }
 
 /// Absent profiles retain automatic discovery for existing projects.
@@ -584,8 +796,10 @@ impl Default for Settings {
             mcp_server: McpServerSettings::default(),
             agent_security: AgentSecuritySettings::default(),
             scopes: Vec::new(),
+            json_schemas: Vec::new(),
             file_colors: FileColorSettings::default(),
             database: DatabaseSettings::default(),
+            settings_sync: SettingsSyncSettings::default(),
             plugins: BTreeMap::new(),
         }
     }
@@ -603,6 +817,17 @@ fn default_keymap() -> &'static str {
 pub struct NamedScope {
     pub name: String,
     pub pattern: String,
+}
+
+/// A schema for the JSON and YAML files matching `files`; wins over a built-in SchemaStore mapping.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct JsonSchemaMapping {
+    pub name: String,
+    /// A URL, or a file path relative to the project.
+    pub schema: String,
+    /// Project-relative paths or glob patterns (`config/*.json`, `**/*.app.yaml`).
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -833,6 +1058,8 @@ pub struct AppearanceSettings {
     pub smooth_scrolling: bool,
     pub full_path_in_title: bool,
     pub project_colors_in_toolbar: bool,
+    /// Strength of the project colour tint in the window header, in percent (10–70).
+    pub project_color_strength: u8,
     pub dnd_with_alt_only: bool,
     pub menu_icons: bool,
     /// `hamburger` | `merged` | `toolbar` (a separate row): main menu presentation in the frameless title bar.
@@ -851,6 +1078,8 @@ pub struct AppearanceSettings {
     pub widescreen_tool_windows: bool,
     /// Each tool window keeps its own size; off, the windows of a side share one.
     pub remember_tool_window_sizes: bool,
+    /// Tool window shortcuts hide an open unfocused window right away instead of focusing it first.
+    pub toggle_tool_windows_on_shortcut: bool,
     /// View › Appearance › Toolbar; hidden leaves IDEA's compact window header.
     pub show_main_toolbar: bool,
     pub show_status_bar: bool,
@@ -972,6 +1201,7 @@ impl Default for AppearanceSettings {
             smooth_scrolling: true,
             full_path_in_title: false,
             project_colors_in_toolbar: true,
+            project_color_strength: 22,
             dnd_with_alt_only: false,
             menu_icons: true,
             main_menu_style: "hamburger".into(),
@@ -984,6 +1214,7 @@ impl Default for AppearanceSettings {
             show_tool_window_badges: true,
             widescreen_tool_windows: false,
             remember_tool_window_sizes: false,
+            toggle_tool_windows_on_shortcut: false,
             show_main_toolbar: true,
             show_status_bar: true,
             navigation_bar: NavigationBarPosition::StatusBar,
@@ -1211,6 +1442,8 @@ pub struct LanguagesSettings {
     pub prettier: ExternalFormatterSettings,
     pub oxfmt: ExternalFormatterSettings,
     pub biome: ExternalFormatterSettings,
+    /// dprint formats every file its configuration covers: `languages` is unused.
+    pub dprint: ExternalFormatterSettings,
     pub ruff: ExternalFormatterSettings,
     pub black: ExternalFormatterSettings,
     pub java: JavaSettings,
@@ -1219,6 +1452,7 @@ pub struct LanguagesSettings {
     pub arduino: ArduinoSettings,
     pub zig: ZigSettings,
     pub flutter: FlutterSettings,
+    pub swift: SwiftSettings,
 }
 
 impl Default for LanguagesSettings {
@@ -1237,6 +1471,7 @@ impl Default for LanguagesSettings {
                 languages: BIOME_LANGUAGES.iter().map(|&l| l.into()).collect(),
                 ..ExternalFormatterSettings::default()
             },
+            dprint: ExternalFormatterSettings { languages: Vec::new(), ..ExternalFormatterSettings::default() },
             ruff: ExternalFormatterSettings {
                 languages: vec!["python".into()],
                 ..ExternalFormatterSettings::default()
@@ -1251,6 +1486,7 @@ impl Default for LanguagesSettings {
             arduino: ArduinoSettings::default(),
             zig: ZigSettings::default(),
             flutter: FlutterSettings::default(),
+            swift: SwiftSettings::default(),
         }
     }
 }
@@ -1314,6 +1550,7 @@ impl LanguagesSettings {
             ExternalFormatter::Prettier => &self.prettier,
             ExternalFormatter::Oxfmt => &self.oxfmt,
             ExternalFormatter::Biome => &self.biome,
+            ExternalFormatter::Dprint => &self.dprint,
             ExternalFormatter::Ruff => &self.ruff,
             ExternalFormatter::Black => &self.black,
         }
@@ -1327,6 +1564,7 @@ pub enum ExternalFormatter {
     Prettier,
     Oxfmt,
     Biome,
+    Dprint,
     Ruff,
     Black,
 }
@@ -1338,6 +1576,7 @@ impl ExternalFormatter {
             Self::Prettier => "prettier",
             Self::Oxfmt => "oxfmt",
             Self::Biome => "biome",
+            Self::Dprint => "dprint",
             Self::Ruff => "ruff",
             Self::Black => "black",
         }
@@ -1348,11 +1587,11 @@ impl ExternalFormatter {
 pub const BIOME_LANGUAGES: [&str; 8] =
     ["css", "graphql", "javascript", "javascriptreact", "typescript", "typescriptreact", "json", "jsonc"];
 
-/// An external formatter (Prettier, oxfmt, Biome, Ruff, Black) and the languages it formats.
+/// An external formatter (Prettier, oxfmt, Biome, dprint, Ruff, Black) and the languages it formats.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ExternalFormatterSettings {
-    /// Empty path: project node_modules (Prettier/oxfmt/Biome), managed installation, then PATH.
+    /// Empty path: project node_modules (Prettier/oxfmt/Biome/dprint), managed installation, then PATH.
     pub path: String,
     /// Ruff only: directory containing its configuration, or a configuration file.
     pub configuration_directory: String,
@@ -1360,6 +1599,8 @@ pub struct ExternalFormatterSettings {
     /// Prefer this formatter even when a language server offers formatting.
     pub prefer: bool,
     pub run_on_save: bool,
+    /// Ruff only: apply safe lint fixes (`ruff check --fix-only`) on save, independently of formatting.
+    pub fix_on_save: bool,
 }
 
 impl Default for ExternalFormatterSettings {
@@ -1388,6 +1629,7 @@ impl Default for ExternalFormatterSettings {
             .collect(),
             prefer: false,
             run_on_save: false,
+            fix_on_save: false,
         }
     }
 }
@@ -1413,6 +1655,15 @@ pub struct PythonSettings {
     /// Folders the user added to an interpreter's `sys.path` (All Interpreters › Show Paths),
     /// by interpreter executable; absolute or `~/`.
     pub interpreter_paths: BTreeMap<String, Vec<String>>,
+    /// Default test runner (Settings › Python › Testing): `auto` (pytest when the project uses
+    /// it, else unittest), `pytest` or `unittest`.
+    pub test_runner: String,
+    /// What Profile runs Python under (Settings › Python › Profiler): `auto` (py-spy where it
+    /// is installed and samples without root, else cProfile), `cprofile` or `py-spy`.
+    pub profiler: String,
+    /// Show matplotlib figures of Python runs in the Plots tool window (the IDE sets `MPLBACKEND`
+    /// unless the run sets it); off: matplotlib's own window.
+    pub show_plots_in_tool_window: bool,
 }
 
 impl Default for PythonSettings {
@@ -1425,6 +1676,9 @@ impl Default for PythonSettings {
             hide_other_project_interpreters: false,
             show_interpreter_paths: true,
             interpreter_paths: BTreeMap::new(),
+            test_runner: "auto".into(),
+            profiler: "auto".into(),
+            show_plots_in_tool_window: true,
         }
     }
 }
@@ -1515,6 +1769,26 @@ impl Default for RustSettings {
 pub struct ZigSettings {
     /// Directory holding the `zig` executable; empty = the one on `PATH`.
     pub zig: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SwiftSettings {
+    /// The Xcode (`Xcode.app` or its `Contents/Developer`) whose tools the project's sourcekit-lsp,
+    /// `xcodebuild`, `xcrun` and terminals use, as `DEVELOPER_DIR`. Empty = the `xcode-select` one.
+    pub xcode: String,
+}
+
+impl SwiftSettings {
+    /// [`Self::xcode`] as a `DEVELOPER_DIR` value (`Xcode.app` gets `/Contents/Developer`); `None` when unset.
+    pub fn developer_dir(&self) -> Option<std::path::PathBuf> {
+        let xcode = self.xcode.trim();
+        if xcode.is_empty() {
+            return None;
+        }
+        let path = std::path::Path::new(xcode);
+        Some(if path.extension().is_some_and(|e| e == "app") { path.join("Contents/Developer") } else { path.into() })
+    }
 }
 
 /// The Flutter plugin's "Flutter SDK path".
@@ -1723,12 +1997,36 @@ pub struct TypeScriptSettings {
     /// plugin (hybrid mode; a Vue project's program alone needs ~3 GiB, and the
     /// vtsls default 3072 dies in a GC death spiral), else unset (vtsls default).
     pub tsserver_max_memory: u32,
+    /// tsserver's log (`typescript.tsserver.log`). TypeScript: Open TS Server Log opens it.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = TsServerLog)]
+    pub tsserver_log: TsServerLog,
+    /// Problems › TypeScript project errors: the project's own `tsc --watch` per root
+    /// `tsconfig.json` reports the errors of files that are not open.
+    pub watch_problems: bool,
 }
 
 impl Default for TypeScriptSettings {
     fn default() -> Self {
-        Self { version: "bundled".into(), tsserver_max_memory: 0 }
+        Self {
+            version: "bundled".into(),
+            tsserver_max_memory: 0,
+            tsserver_log: TsServerLog::Off,
+            watch_problems: false,
+        }
     }
+}
+
+/// tsserver's log verbosity, as vtsls' `typescript.tsserver.log` spells it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum TsServerLog {
+    #[default]
+    Off,
+    Terse,
+    Normal,
+    RequestTime,
+    Verbose,
 }
 
 /// Dependency scope for a module dependency or project library (IDEA's Modules › Dependencies).
@@ -1754,6 +2052,37 @@ pub struct ProjectLibrary {
     /// Documentation archives (`-javadoc.jar`) or directories.
     pub javadocs: Vec<String>,
     pub scope: DependencyScope,
+}
+
+/// A library class entry written as a jar glob: `dir/*.jar` → `(dir, false)`, `dir/**/*.jar` → `(dir, true)`.
+pub fn split_jar_glob(entry: &str) -> Option<(&str, bool)> {
+    let entry = entry.trim();
+    if let Some(base) = entry.strip_suffix("/**/*.jar").or_else(|| entry.strip_suffix(r"\**\*.jar")) {
+        return Some((base, true));
+    }
+    entry.strip_suffix("/*.jar").or_else(|| entry.strip_suffix(r"\*.jar")).map(|base| (base, false))
+}
+
+/// The `.jar` files in `dir` (and its subfolders when `recursive`), sorted by name per folder.
+pub fn jar_files(dir: &std::path::Path, recursive: bool) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, recursive: bool, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() && recursive => walk(&path, true, out),
+                Ok(t) if t.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("jar")) => {
+                    out.push(path)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, recursive, &mut out);
+    out
 }
 
 /// Dependency entry of a module (Project Structure › Modules › Dependencies).
@@ -1904,6 +2233,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_xcode_setting_becomes_a_developer_dir() {
+        let dir = |xcode: &str| SwiftSettings { xcode: xcode.into() }.developer_dir();
+        assert_eq!(dir(""), None);
+        assert_eq!(dir("  "), None);
+        assert_eq!(dir("/Applications/Xcode-beta.app"), Some("/Applications/Xcode-beta.app/Contents/Developer".into()));
+        assert_eq!(
+            dir("/Applications/Xcode.app/Contents/Developer"),
+            Some("/Applications/Xcode.app/Contents/Developer".into())
+        );
+        let s: Settings = serde_json::from_str(r#"{"languages":{"swift":{"xcode":"/X.app"}}}"#).unwrap();
+        assert_eq!(s.languages.swift.xcode, "/X.app");
+    }
+
+    #[test]
+    fn ruff_safe_fixes_on_save_default_off_and_round_trip() {
+        let old: Settings = serde_json::from_str(r#"{"languages":{"ruff":{"runOnSave":true}}}"#).unwrap();
+        assert!(old.languages.ruff.run_on_save);
+        assert!(!old.languages.ruff.fix_on_save);
+        let on: Settings = serde_json::from_str(r#"{"languages":{"ruff":{"fixOnSave":true}}}"#).unwrap();
+        assert!(on.languages.ruff.fix_on_save);
+        assert_eq!(serde_json::to_value(&on).unwrap()["languages"]["ruff"]["fixOnSave"], true);
+    }
+
+    #[test]
+    fn tsserver_log_reads_known_levels_and_drops_anything_else() {
+        let log = |v: &str| {
+            let s: Settings =
+                serde_json::from_str(&format!(r#"{{"languages":{{"typescript":{{"tsserverLog":{v}}}}}}}"#)).unwrap();
+            s.languages.typescript.tsserver_log
+        };
+        assert_eq!(log(r#""requestTime""#), TsServerLog::RequestTime);
+        assert_eq!(log(r#""verbose""#), TsServerLog::Verbose);
+        assert_eq!(log(r#""--trace""#), TsServerLog::Off);
+        assert_eq!(log("3"), TsServerLog::Off);
+        assert_eq!(serde_json::to_value(TsServerLog::RequestTime).unwrap(), "requestTime");
+    }
+
+    #[test]
     fn python_interpreter_may_name_a_run_target() {
         let python = |interpreter: &str| PythonSettings { interpreter: interpreter.into(), ..Default::default() };
         assert_eq!(python("target:web").run_target(), Some("web"));
@@ -1934,6 +2301,19 @@ mod tests {
         assert!(!off.appearance.smooth_scrolling);
         let json = serde_json::to_value(&off).unwrap();
         assert_eq!(json["appearance"]["smoothScrolling"], false);
+    }
+
+    #[test]
+    fn database_output_destination_defaults_and_round_trips() {
+        let old: Settings = serde_json::from_str(r#"{"database":{"inEditorResults":true}}"#).unwrap();
+        assert_eq!(old.database.output_destination, DatabaseOutputDestination::DatabaseOutput);
+        assert!(old.database.in_editor_results);
+
+        let services: Settings = serde_json::from_str(r#"{"database":{"outputDestination":"services"}}"#).unwrap();
+        assert_eq!(services.database.output_destination, DatabaseOutputDestination::Services);
+        let saved = serde_json::to_value(&services).unwrap();
+        assert_eq!(saved["database"]["outputDestination"], "services");
+        assert_eq!(serde_json::from_value::<Settings>(saved).unwrap().database, services.database);
     }
 
     #[test]
@@ -2106,6 +2486,21 @@ mod tests {
             assert_eq!(json["appearance"]["showToolWindowBadges"], enabled);
             let restored: Settings = serde_json::from_value(json).unwrap();
             assert_eq!(restored.appearance.show_tool_window_badges, enabled);
+        }
+    }
+
+    #[test]
+    fn toggle_tool_windows_on_shortcut_defaults_off_and_round_trips() {
+        let old: Settings = serde_json::from_str(r#"{"appearance":{"showToolWindowNames":true}}"#).unwrap();
+        assert!(!old.appearance.toggle_tool_windows_on_shortcut);
+        assert!(!Settings::default().appearance.toggle_tool_windows_on_shortcut);
+        for enabled in [true, false] {
+            let mut settings = Settings::default();
+            settings.appearance.toggle_tool_windows_on_shortcut = enabled;
+            let json = serde_json::to_value(&settings).unwrap();
+            assert_eq!(json["appearance"]["toggleToolWindowsOnShortcut"], enabled);
+            let restored: Settings = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.appearance.toggle_tool_windows_on_shortcut, enabled);
         }
     }
 

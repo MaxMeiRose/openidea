@@ -1,5 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { AgentEntry, AgentTask } from "../src/bindings";
+import type * as AgentStore from "../src/features/agents/store";
+import type * as Ipc from "../src/platform/ipc";
 
 const task: AgentTask = {
   id: "long-chat",
@@ -209,4 +211,187 @@ test("opens a folded process run with the keyboard and jumps back to the latest 
   await page.keyboard.press("Enter");
   await expect(jump).toBeHidden();
   await expect.poll(() => stream.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(40);
+});
+
+test("paints earlier turns past folded process runs longer than ENTRY_BATCH", async ({ page }) => {
+  const longRun = (prefix: string, count: number): AgentEntry[] =>
+    Array.from({ length: count }, (_, i): AgentEntry => ({
+      type: "tool",
+      id: `${prefix}-${i}`,
+      kind: i % 3 === 0 ? "edit" : i % 2 === 0 ? "execute" : "read",
+      title: `tool ${prefix}-${i}`,
+      status: "completed",
+      locations: [],
+      output: null,
+      diffs: [],
+    }));
+  const longProcessEntries: AgentEntry[] = [
+    { type: "user", text: "Earliest request before long runs", attachments: [], steered: false },
+    { type: "agent", text: "Initial reply" },
+    { type: "user", text: "Split PR into three focused PRs", attachments: [], steered: false },
+    ...longRun("batch-a", 75),
+    { type: "agent", text: "Interim status update" },
+    ...longRun("batch-b", 75),
+  ];
+  await page.goto("/");
+  await page.getByRole("tree", { name: "Project" }).waitFor();
+  await page.evaluate(
+    async ({ task, entries }) => {
+      const path = "/src/features/agents/store.ts";
+      const store = await import(path);
+      store.useAgents.setState({
+        loaded: true,
+        error: null,
+        providers: [],
+        tasks: new Map([[task.id, { ...task, status: "running" }]]),
+        entries: new Map([[task.id, entries]]),
+        unread: new Set(),
+        docked: null,
+      });
+      store.openTaskInEditorLocation(task.id);
+    },
+    { task, entries: longProcessEntries },
+  );
+  const stream = page.locator("[class*='_stream_']:visible");
+  await expect(stream.getByText("Earliest request before long runs")).toBeVisible();
+  await expect(stream.getByText("Split PR into three focused PRs")).toBeVisible();
+  await expect(stream.getByText("Interim status update")).toBeVisible();
+});
+
+test("keeps earlier messages visible and upward wheel scrolling working after a tall row collapses", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 980, height: 640 });
+  await page.goto("/");
+  await page.getByRole("tree", { name: "Project" }).waitFor();
+  await page.evaluate(async () => {
+    const storePath = "/src/features/agents/store.ts";
+    const themePath = "/src/workbench/theme.ts";
+    const ipcPath = "/src/platform/ipc.ts";
+    const store: typeof AgentStore = await import(storePath);
+    const { previewTheme } = await import(themePath);
+    const { commands }: typeof Ipc = await import(ipcPath);
+    previewTheme("light");
+    const taskId = "collapse-scroll";
+    commands.agentRespond = async (_id: string, permId: number, _answer: string | null) => {
+      const current = store.useAgents.getState().entries.get(taskId) ?? [];
+      store.useAgents.setState({
+        entries: new Map([
+          [
+            taskId,
+            [
+              ...current.map((entry) =>
+                entry.type === "permission" && entry.id === permId
+                  ? { ...entry, chosen: "Layered architecture diagram" }
+                  : entry,
+              ),
+              { type: "thought", text: "Planning the layered architecture diagram…", startedMs: Date.now() },
+            ],
+          ],
+        ]),
+      });
+      return { status: "ok", data: null };
+    };
+    const priorTurns: AgentEntry[] = Array.from({ length: 8 }, (_, turn): AgentEntry[] => [
+      { type: "user", text: `Earlier request ${turn}`, attachments: [], steered: false },
+      { type: "agent", text: `Earlier reply ${turn} with context from the repository.` },
+    ]).flat();
+    const history: AgentEntry[] = [
+      ...priorTurns,
+      {
+        type: "user",
+        text: "Can you review the architecture design and convert Section 2.1 into a diagram?",
+        attachments: ["architecture_design.md"],
+        sentMs: Date.now() - 180_000,
+        steered: false,
+      },
+      {
+        type: "agent",
+        text: "I reviewed `architecture_design.md` against the codebase. Before generating the diagram, please confirm the layout preferences below.",
+      },
+      {
+        type: "permission",
+        id: 1,
+        title: "Choose diagram options",
+        command: null,
+        options: [
+          { id: "submit", name: "Submit", kind: "allow_once" },
+          { id: "cancel", name: "Cancel", kind: "reject_once" },
+        ],
+        questions: [
+          {
+            header: "Style",
+            question: "Which visual style should Section 2.1 use?",
+            multiSelect: false,
+            options: Array.from({ length: 8 }, (_, i) => ({
+              label: i === 0 ? "Layered architecture diagram (Recommended)" : `Alternative layout style ${i + 1}`,
+              description:
+                "Horizontal pipeline tiers with a dedicated right-hand artifact rail so connectors never cross.",
+              preview: null,
+            })),
+          },
+        ],
+        chosen: null,
+      },
+    ];
+    store.useAgents.setState({
+      loaded: true,
+      error: null,
+      providers: [],
+      tasks: new Map([
+        [
+          taskId,
+          {
+            id: taskId,
+            title: "Can you review the architecture design",
+            status: "running",
+            isolation: "local",
+            provider: "copilot",
+            model: null,
+            cwd: "/dev/acme-api",
+            branch: null,
+            base: null,
+            baseCommit: null,
+            error: null,
+            createdMs: Date.now() - 180_000,
+            updatedMs: Date.now(),
+            config: [],
+            commands: [],
+            usage: null,
+            queue: [],
+          },
+        ],
+      ]),
+      entries: new Map([[taskId, history]]),
+      unread: new Set(),
+      docked: null,
+    });
+    store.openTaskInEditorLocation(taskId);
+  });
+
+  const stream = page.locator("[class*='_stream_']:visible");
+  const card = page.getByRole("form", { name: "Choose diagram options" });
+  await expect(card).toBeVisible();
+
+  // Scroll slightly away so the tall card's header sits above `.stream` while Submit stays in view, then submit.
+  await card.getByRole("radio", { name: /^Layered architecture diagram/ }).check();
+  await stream.hover();
+  await page.mouse.wheel(0, -10);
+  await stream.evaluate((el) => {
+    el.scrollTop = el.scrollHeight - el.clientHeight - 4;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await card.getByRole("button", { name: "Submit", exact: true }).click();
+  await expect(card).toHaveCount(0);
+
+  // Immediately after collapsing, the preceding reply stays visible in the viewport with no blank slack lockup.
+  await expect(stream.getByText("I reviewed")).toBeInViewport();
+
+  // Scrolling upward with the wheel reaches the earliest turns without snapping scrollTop back.
+  await stream.hover();
+  for (let i = 0; i < 12; i++) {
+    await page.mouse.wheel(0, -120);
+    await page.waitForTimeout(20);
+  }
+  await expect(stream.getByText("Earlier reply 0 with context from the repository.")).toBeInViewport();
 });

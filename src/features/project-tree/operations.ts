@@ -22,6 +22,7 @@ import { beginLocalImport, projectFs } from "./fs";
 import { renameCopiedJavaType } from "./javaCopy";
 import { javaPackageAt, pastedJavaClass, withJavaPackage } from "./javaPaste";
 import { currentRoots } from "@/platform/projectRoots";
+import { notifyFileOperation } from "@/platform/fileOps";
 import { IpcError, isCancelled, isTauri } from "@/platform/ipc";
 import { MEMBER_PREFIX, type ProjectNode } from "./model";
 import {
@@ -41,7 +42,9 @@ import {
   type Editing,
   isFilteredMode,
   isReadOnlyPath,
+  isUnavailablePath,
   loadDir,
+  reloadLoadedDirs,
   revealPath,
   setClipboard,
   setExpanded,
@@ -56,8 +59,8 @@ import { pathToCopy, type PathKind } from "@/platform/copyPath";
 import { projectFolder, relativePath, useProject } from "@/platform/project";
 export type { PathKind } from "@/platform/copyPath";
 
-/** Nodes that may be renamed, moved or deleted (not roots, groups or library sources). */
-const mutable = (n: ProjectNode) => !n.root && !n.placeholder && !n.readOnly;
+/** Nodes that may be renamed, moved or deleted (not roots, groups, library sources or unavailable paths). */
+const mutable = (n: ProjectNode) => !n.root && !n.placeholder && !n.readOnly && !isUnavailablePath(n.path);
 
 const get = () => useProjectTree.getState();
 const caseInsensitiveOs = (os: string) => os === "windows" || os === "macos";
@@ -140,6 +143,15 @@ export async function openFile(
   path: string,
   opts: { preview?: boolean; focus?: boolean; external?: boolean; side?: boolean } = {},
 ) {
+  if (isUnavailablePath(path) && !get().openFiles.includes(path)) {
+    notifications().notify({
+      level: "warning",
+      title: tx`Cannot open ${nameOf(path)}`,
+      body: tx("The project directory is currently unavailable."),
+      key: "project.unavailable",
+    });
+    return;
+  }
   const editor = maybeEditorService();
   if (!editor) {
     notifications().notify({ level: "warning", title: "No editor available", body: path, key: "project.noEditor" });
@@ -223,12 +235,12 @@ export function openMoveDialog(nodes: ProjectNode[] = selectedNodes(), target?: 
 }
 
 /** Copy… (F5): IDEA's Copy dialog for the selection, into the folder it is in. */
-export function openCopyDialog(nodes: ProjectNode[] = selectedNodes()) {
-  const copyable = nodes.filter((n) => !n.root && !n.group);
+export function openCopyDialog(nodes: ProjectNode[] = selectedNodes(), options: { forceOpenInEditor?: boolean } = {}) {
+  const copyable = nodes.filter((n) => !n.root && !n.group && !isUnavailablePath(n.path));
   const paths = topLevelPaths(copyable);
   if (!paths.length) return;
   const single = paths.length === 1 && copyable.some((n) => n.path === paths[0] && n.dir);
-  openCopyDialogFor(paths, parentOf(paths[0]!), single);
+  openCopyDialogFor(paths, parentOf(paths[0]!), single, options.forceOpenInEditor);
 }
 
 function openMoveDialogFor(paths: string[], target?: string, dir?: boolean, done?: () => void) {
@@ -456,10 +468,16 @@ export function findFileUsages(path: string) {
 export async function reloadFromDisk(nodes: ProjectNode[] = selectedNodes()) {
   const targets = nodes.filter((n) => !n.placeholder);
   if (!targets.length) return;
+  const { listings, unavailableRoots } = get();
   const dirs = new Set(targets.map((n) => (n.dir ? n.path : parentOf(n.path))));
-  const loaded = [...get().listings.keys()].filter((p) => [...dirs].some((d) => isSameOrInside(p, d)));
-  await Promise.all(loaded.map((p) => loadDir(p, true)));
-  const files = targets.filter((n) => !n.dir).map((n) => n.path);
+  const loaded = [...listings.keys()].filter((p) => [...dirs].some((d) => isSameOrInside(p, d)));
+  const missingRoots =
+    unavailableRoots.size > 0
+      ? [...unavailableRoots].filter((r) => [...dirs].some((d) => isSameOrInside(d, r)) && !listings.has(r))
+      : [];
+  if (missingRoots.length) await Promise.all(missingRoots.map((r) => loadDir(r, true)));
+  await reloadLoadedDirs([...loaded, ...dirs]);
+  const files = targets.filter((n) => !n.dir && !isUnavailablePath(n.path)).map((n) => n.path);
   if (files.length) delegate("file.reloadFromDisk", files);
 }
 
@@ -573,7 +591,9 @@ export async function undoDelete(): Promise<boolean> {
 // Clipboard / move / copy
 
 export function copySelection(cut: boolean) {
-  const paths = topLevelPaths(selectedNodes().filter((n) => (cut ? mutable(n) : !n.root && !n.group)));
+  const paths = topLevelPaths(
+    selectedNodes().filter((n) => (cut ? mutable(n) : !n.root && !n.group && !isUnavailablePath(n.path))),
+  );
   if (!paths.length) return;
   // Remote paths are useful as text, but do not name files on the client.
   const remote = isRemoteWindow();
@@ -591,13 +611,21 @@ let osHasImage = false;
 /** The clipboard holds Java code, which Paste turns into a file. */
 let osHasJava = false;
 
-/** Keeps Paste enabled for what Explorer copied; called when the window gains focus. */
-export async function refreshOsClipboard() {
-  try {
-    await readOsClipboard();
-  } catch {
+let refreshing: Promise<void> | null = null;
+
+/**
+ * Keeps Paste enabled for what Explorer copied; called when the window gains focus. A focus
+ * while a refresh is still reading (restoring a window fires several) joins that refresh.
+ */
+export function refreshOsClipboard(): Promise<void> {
+  refreshing ??= readOsClipboard()
+    .then(() => undefined)
     // A busy clipboard is not evidence that the user's copy has changed.
-  }
+    .catch(() => undefined)
+    .finally(() => {
+      refreshing = null;
+    });
+  return refreshing;
 }
 
 async function readOsClipboard(): Promise<string[] | null> {
@@ -755,7 +783,7 @@ function sameFiles(files: string[], paths: string[] | undefined): boolean {
   return key(files) === key(paths);
 }
 
-function openCopyDialogFor(paths: string[], target: string, dir?: boolean) {
+function openCopyDialogFor(paths: string[], target: string, dir?: boolean, forceOpenInEditor = false) {
   if (!paths.length) return;
   void loadDir(target);
   openFileRefactorDialog({
@@ -763,12 +791,40 @@ function openCopyDialogFor(paths: string[], target: string, dir?: boolean) {
     paths,
     target,
     dir,
+    forceOpenInEditor,
     copy: async (to, name, openInEditor) => {
-      const first = await transfer(paths, to, "copy", name ?? undefined);
+      const first = await copyDialogPaths(paths, to, name, dir);
       if (typeof first === "string" && openInEditor) void openFile(first, { focus: true });
       return !!first;
     },
   });
+}
+
+/** A single open file is copied from its document buffer; closed files keep the filesystem copy path. */
+async function copyDialogPaths(
+  paths: string[],
+  target: string,
+  name: string | null,
+  dir?: boolean,
+): Promise<string | boolean> {
+  const source = !dir && paths.length === 1 ? paths[0]! : null;
+  if (!source) return transfer(paths, target, "copy", name ?? undefined);
+  const to = joinPath(target, name ?? nameOf(source));
+  try {
+    const copied = await maybeEditorService()?.copyAs?.(source, to);
+    if (copied === undefined || copied === null) return transfer(paths, target, "copy", name ?? undefined);
+    if (!copied) return false;
+    notifyFileOperation({ kind: "created", paths: [to] });
+    // Preserve the Copy dialog's Java class rename for buffer-backed copies too.
+    await renameCopiedJavaType(source, to).catch(() => undefined);
+    await loadDir(target, true);
+    expandFolder(target);
+    revealPath(to, false);
+    return to;
+  } catch (e) {
+    fail("Some items could not be copied", e);
+    return false;
+  }
 }
 
 type ConflictChoice = "overwrite" | "skip" | "copy";
@@ -941,7 +997,7 @@ export async function dropPaths(paths: string[], target: string, copy: boolean) 
   const movable = topLevelPaths(
     paths
       .map((p) => currentModel().byKey.get(currentModel().keyOfPath.get(p) ?? p))
-      .filter((n): n is ProjectNode => !!n && (copy || !n.readOnly)),
+      .filter((n): n is ProjectNode => !!n && !isUnavailablePath(n.path) && (copy || !n.readOnly)),
   ).filter((p) => copy || parentOf(p) !== target);
   if (!movable.length) return;
   // IDEA opens the Move refactoring dialog for drops inside the project.
@@ -978,7 +1034,34 @@ export function pathsFor(kind: PathKind, nodes: ProjectNode[] = selectedNodes())
 }
 
 export async function copyPaths(kind: PathKind, nodes: ProjectNode[] = selectedNodes()) {
-  const text = pathsFor(kind, nodes).join("\n");
+  await copyText(pathsFor(kind, nodes).join("\n"));
+}
+
+/** IDEA's Reference of each node: `com.example.App` for `App.java`, the package for a folder. */
+export function referencesFor(nodes: ProjectNode[] = selectedNodes()): string[] {
+  const root = useProject.getState().project?.root;
+  const roots = currentRoots();
+  return nodes
+    .map((n) =>
+      root && n.path !== root && isSameOrInside(n.path, root)
+        ? javaReference(relativePath(root, n.path), n.dir, roots)
+        : null,
+    )
+    .filter((r): r is string => r !== null);
+}
+
+export async function copyReferences(nodes: ProjectNode[] = selectedNodes()) {
+  await copyText(referencesFor(nodes).join("\n"));
+}
+
+function javaReference(rel: string, dir: boolean, roots: ReturnType<typeof currentRoots>): string | null {
+  if (!dir && !rel.endsWith(".java")) return null;
+  const name = javaPackageAt(dir ? rel : rel.slice(0, -".java".length), roots);
+  // Every segment a Java identifier: leaves out `package-info.java` and folders like `my-app`.
+  return name && /^[\p{L}_$][\p{L}\p{N}_$]*(\.[\p{L}_$][\p{L}\p{N}_$]*)*$/u.test(name) ? name : null;
+}
+
+async function copyText(text: string) {
   if (!text) return;
   try {
     await writeClipboardText(text);
@@ -1040,7 +1123,7 @@ export function delegate(id: string, arg: unknown): boolean {
  * a directory or several nodes open the Reformat Code dialog. False when nothing applies.
  */
 export function reformatNodes(nodes: readonly ProjectNode[]): boolean {
-  const targets = nodes.filter((n) => !n.group && !n.readOnly);
+  const targets = nodes.filter((n) => !n.group && !n.readOnly && !isUnavailablePath(n.path));
   if (!targets.length) return false;
   if (targets.length === 1 && !targets[0]!.dir) return delegate("code.reformatFile", { path: targets[0]!.path });
   return delegate("code.reformatFiles", {

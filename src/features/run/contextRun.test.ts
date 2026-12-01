@@ -115,6 +115,20 @@ describe("run context menu group", () => {
     expect(contextMenuItems("projectView", { paths: [`${ROOT}/src/components`], dirs: [true] })).toEqual([]);
   });
 
+  it("project view: Run / Debug '<project>' on a .NET project file (#5635)", () => {
+    const items = contextMenuItems("projectView", { paths: [`${ROOT}/src/App/App.csproj`], dirs: [false] });
+    expect(items[0]).toMatchObject({
+      action: "run.runContext",
+      label: "Run 'App'",
+      icon: "run",
+      arg: { path: `${ROOT}/src/App/App.csproj`, dir: false },
+    });
+    expect(items[1]).toMatchObject({ action: "run.debugContext", label: "Debug 'App'", icon: "debug" });
+    // A solution or a shared props file gets no Run / Debug entries.
+    expect(contextMenuItems("projectView", { paths: [`${ROOT}/src/App/App.sln`], dirs: [false] })).toEqual([]);
+    expect(contextMenuItems("projectView", { paths: [`${ROOT}/Directory.Build.props`], dirs: [false] })).toEqual([]);
+  });
+
   it("routes an attached Spring Boot main and its tests through the member's Maven build", () => {
     const member = "/work/spring";
     const project = useProject.getState().project!;
@@ -383,6 +397,38 @@ describe("Debug entry", () => {
     expect(
       await compiledDebugPlan(config({ id: "user:x", kind: "zig", command: "zig", args: ["run", "x.zig"], cwd: null })),
     ).toBeNull();
+  });
+});
+
+describe("Go tests in the project view", () => {
+  const goTest: RunConfig = {
+    ...npmTest,
+    id: "go:test",
+    name: "go test ./...",
+    kind: "go",
+    command: "go",
+    args: ["test", "./..."],
+    debugAdapter: "delve",
+  };
+  const view = (path: string, dir: boolean) =>
+    labels(contextMenuItems("projectView", { paths: [path], dirs: [dir] })).filter((l) => !l.startsWith("run.modify"));
+
+  beforeEach(() => {
+    useProject.setState({ project: { name: "app", root: ROOT, trusted: true, isGit: false, settings: {} } as never });
+    useRun.setState({ configs: [goTest], loaded: true });
+  });
+  afterEach(() => {
+    useProject.setState({ project: null });
+    useRun.setState({ configs: [], loaded: false });
+  });
+
+  it("a package directory and the module root: Run / Debug 'go test <package>/...'", () => {
+    expect(view(`${ROOT}/cart`, true)).toEqual([
+      "run.runContext|Run 'go test cart/...'|run",
+      "run.debugContext|Debug 'go test cart/...'|debug",
+    ]);
+    expect(view(ROOT, true)[0]).toBe("run.runContext|Run 'go test ./...'|run");
+    expect(view(`${ROOT}/cart/testdata`, true)).toEqual([]);
   });
 });
 

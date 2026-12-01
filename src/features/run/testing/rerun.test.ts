@@ -122,10 +122,18 @@ describe("rerunFailedConfig", () => {
 
   it("pytest: node ids replace explicit paths", async () => {
     const c = (await rerunFailedConfig(cfg("pytest", ".venv/bin/pytest", ["-q", "tests/", "-k", "slow"]), [
-      ["tests/test_x.py", "TestC", "test_y[1]"],
+      ["tests/test_x.py", "TestC", "test_y", "[1]"],
       ["tests/test_z.py", "test_a"],
     ]))!;
     expect(c.args).toEqual(["-q", "tests/test_x.py::TestC::test_y[1]", "tests/test_z.py::test_a"]);
+  });
+
+  it("pytest: a parametrized test reruns all of its cases, a case only itself", async () => {
+    const c = (await rerunFailedConfig(cfg("pytest", "pytest", []), [
+      ["tests/test_x.py", "test_div"],
+      ["tests/test_x.py", "test_div", "[a::b.c]"],
+    ]))!;
+    expect(c.args).toEqual(["tests/test_x.py::test_div", "tests/test_x.py::test_div[a::b.c]"]);
   });
 
   it("django: dotted labels in place of the run's target, options kept", async () => {
@@ -165,6 +173,21 @@ describe("rerunFailedConfig", () => {
       ["test", "-v", "-run", "^TestX$", "example.com/m/other"],
     ]);
     expect(new Set(configs.map((config) => config.id)).size).toBe(2);
+  });
+
+  it("swift: a --filter per failed test, replacing the run's own", async () => {
+    expect(
+      (await rerunFailedConfig(cfg("swift", "swift", ["test", "--filter", "Old"]), [
+        ["TallyTests", "TallyXCTests", "testDeliberatelyFails"],
+        ["TallyTests", "TallySuite", "deliberatelyFails()"],
+      ]))!.args,
+    ).toEqual([
+      "test",
+      "--filter",
+      String.raw`\bTallyTests[./]TallyXCTests[./]testDeliberatelyFails\b`,
+      "--filter",
+      String.raw`\bTallyTests[./]TallySuite[./]deliberatelyFails\b`,
+    ]);
   });
 
   it("zig: --test-filter per failed test, straight for `zig test` and via the module root for `zig build`", async () => {
@@ -219,6 +242,15 @@ describe("rerunFailedConfig", () => {
       "-DskipTests=false",
       "-Dmaven.test.skip=false",
     ]);
+  });
+
+  it("jvm: a failed invocation of a parameterized test reruns its method", async () => {
+    expect(
+      (await rerunFailedConfig(cfg("gradle", "./gradlew", ["test"]), [
+        ["com.a.FooTest", "add", "[2] b"],
+        ["com.a.FooTest", "add", "[3] c"],
+      ]))!.args,
+    ).toEqual(["test", "--tests", "com.a.FooTest.add"]);
   });
 
   it("maven: a rerun replaces the previous selection and lets modules without the tests pass", async () => {

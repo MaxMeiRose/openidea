@@ -262,6 +262,9 @@
   flex-wrap: wrap;
   gap: var(--space-1-5) var(--space-4);
 }
+.radios[hidden] {
+  display: none;
+}
 .radio {
   display: inline-flex;
   align-items: center;
@@ -430,6 +433,10 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.roots .rootPath {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .note {
   color: var(--fg-subtle);
   font-size: var(--fs-small);
@@ -535,7 +542,6 @@
   color: var(--fg-secondary);
   font: inherit;
   white-space: nowrap;
-  cursor: pointer;
 }
 .sectionTab:hover {
   background: var(--bg-toolbar-hover);
@@ -602,7 +608,6 @@
   color: var(--fg);
   font: inherit;
   text-align: left;
-  cursor: pointer;
 }
 .sideItem:hover {
   background: var(--bg-hover);
@@ -760,6 +765,10 @@
   padding: 8px 0;
   overflow-y: auto;
 }
+.psNavSearch {
+  flex: none;
+  margin: 0 var(--space-2) var(--space-2);
+}
 .psNavGroup {
   display: flex;
   flex-direction: column;
@@ -788,7 +797,6 @@
   color: var(--fg);
   font: inherit;
   text-align: left;
-  cursor: pointer;
 }
 .psNavItem > span {
   min-width: 0;

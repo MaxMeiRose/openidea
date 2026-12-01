@@ -171,6 +171,14 @@ fn bin_dirs_in(root: &Path, platform: Platform) -> Vec<PathBuf> {
     dirs
 }
 
+/// How [`Method::DotnetTool`] installs a package.
+#[derive(Clone, Copy)]
+struct DotnetToolOptions {
+    package: &'static str,
+    prerelease: bool,
+    min_sdk: u32,
+}
+
 fn managed_bin_dir(root: &Path, spec: &ToolSpec, platform: Platform) -> Option<PathBuf> {
     match spec.fallback.unwrap_or(spec.method) {
         Method::Npm { .. } => Some(root.join("node_modules").join(".bin")),
@@ -383,6 +391,9 @@ fn usages(langs: &[LanguageConfig]) -> BTreeMap<String, Usage> {
             u.companion = true;
         }
     }
+    for (tool, lang) in registry::LANGUAGE_CLIS {
+        map.entry(tool.to_string()).or_default().languages.push(lang.to_string());
+    }
     for (plugin, host) in registry::PLUGIN_HOSTS {
         let languages = map.get(*host).map(|u| u.languages.clone()).unwrap_or_default();
         map.entry(plugin.to_string()).or_default().languages = languages;
@@ -450,6 +461,26 @@ pub fn managed_bundle(app_data: &Path, name: &str) -> Option<PathBuf> {
     let jar = spec.commands.first().filter(|c| is_bundle(c))?;
     let path = tools_dir(app_data).join(spec.name).join("bin").join(jar);
     path.is_file().then_some(path)
+}
+
+/// The `location` of the npm tsserver plugin `name` (the folder holding its `node_modules`),
+/// when the package is installed at the registry's pinned version.
+pub fn managed_npm_plugin(app_data: &Path, name: &str) -> Option<PathBuf> {
+    let spec = registry::find(name)?;
+    let root = tools_dir(app_data);
+    npm_plugin_version(&root, spec)?.1.then_some(root)
+}
+
+/// The installed version of an npm plugin's package, and whether it is the pinned one
+/// (any version when unpinned). `None` for other tools or when it is not installed.
+fn npm_plugin_version(root: &Path, spec: &ToolSpec) -> Option<(String, bool)> {
+    let (ToolKind::Plugin, Method::Npm { packages }) = (spec.kind, spec.method) else { return None };
+    let pkg = npm_name(packages[0]);
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("node_modules").join(pkg).join("package.json")).ok()?).ok()?;
+    let version = json.get("version")?.as_str()?.to_string();
+    let pinned = packages[0].get(pkg.len() + 1..).is_none_or(|pin| pin == version);
+    Some((version, pinned))
 }
 
 /// Installer and detector over one tools directory.
@@ -555,6 +586,10 @@ impl Tools {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(crate) fn http(&self) -> IdeResult<Http> {
+        Ok(Http::new(&self.system_path)?.with_gh_from(&self.child_path))
     }
 
     /// [`Tools::command`] in the project directory.
@@ -841,6 +876,16 @@ impl Tools {
                 Err(_) => (ToolStatus::Missing, None, None),
             };
         }
+        if let (ToolKind::Plugin, Method::Npm { packages }) = (spec.kind, spec.method) {
+            return match npm_plugin_version(&self.root, spec) {
+                Some((version, true)) => (
+                    ToolStatus::Installed,
+                    Some(self.root.join("node_modules").join(npm_name(packages[0]))),
+                    Some(version),
+                ),
+                _ => (ToolStatus::Missing, None, None),
+            };
+        }
         let main = spec.commands[0];
         let managed = managed_bin_dir(&self.root, spec, self.platform).and_then(|d| self.exe_in(&d, main));
         if let Some(path) = managed {
@@ -902,7 +947,7 @@ impl Tools {
                     _ => (ToolStatus::Missing, None, None),
                 }
             }
-            _ => match self.which(main) {
+            _ => match self.which(main).or_else(|| self.found.get(main).cloned()) {
                 Some(path) => {
                     let version = self.query_version(spec, &path);
                     (ToolStatus::OnPath, Some(path), version)
@@ -1012,7 +1057,10 @@ impl Tools {
                 Method::Go { module } => self.install_go(spec, module, cancel, emit)?,
                 Method::Gem { gem } => self.install_gem(spec, gem, cancel, emit)?,
                 Method::GemActive { gem } => self.install_gem_active(gem, cancel, emit)?,
-                Method::DotnetTool { package } => self.install_dotnet_tool(spec, package, cancel, emit)?,
+                Method::DotnetTool { package, prerelease, min_sdk } => {
+                    let options = DotnetToolOptions { package, prerelease, min_sdk };
+                    self.install_dotnet_tool(spec, options, langs, cancel, emit)?
+                }
                 Method::PipVenv { package } => self.install_venv(spec, package, cancel, emit)?,
                 Method::PipUser { package, .. } => self.install_pip_user(package, cancel, emit)?,
                 Method::PipTarget { package, .. } => self.install_pip_target(spec, package, cancel, emit)?,
@@ -1078,6 +1126,7 @@ impl Tools {
             },
             &specs,
             pnpm,
+            !self.downloads.configured_registries_only,
             cancel,
             emit,
         )
@@ -1182,20 +1231,28 @@ impl Tools {
     fn install_dotnet_tool(
         &self,
         spec: &ToolSpec,
-        package: &str,
+        options: DotnetToolOptions,
+        langs: &[LanguageConfig],
         cancel: &CancellationToken,
         emit: Emit,
     ) -> IdeResult<()> {
+        let DotnetToolOptions { package, prerelease, .. } = options;
         let dir = self.root.join(spec.name);
         let _ = std::fs::remove_dir_all(&dir);
         let tool = dir.join("tool");
         std::fs::create_dir_all(&tool)?;
         let dotnet = self.which("dotnet").expect("checked");
-        let version = self.dotnet_tool_version(spec, package, &dotnet, cancel, emit)?;
+        let version = self.dotnet_tool_version(spec, options, langs, &dotnet, cancel, emit)?;
         let mut c = self.command(&dotnet);
         c.args(["tool", "install", package, "--tool-path"]).arg(&tool).args(["--verbosity", "normal"]);
-        if let Some(version) = &version {
-            c.args(["--version", version]);
+        match &version {
+            Some(version) => {
+                c.args(["--version", version]);
+            }
+            None if prerelease => {
+                c.arg("--prerelease");
+            }
+            None => {}
         }
         let result = run_streamed_picking(c, cancel, emit, dotnet::nuget_errors).and_then(|_| {
             // The tool's apphost looks for .NET in the default location only; a
@@ -1230,17 +1287,20 @@ impl Tools {
     }
 
     /// The `--version` to install `package` with: `None` for the latest, or the newest version
-    /// the installed SDK supports. Fails when there is no SDK, or no version runs on it.
+    /// the installed SDK supports. Fails when there is no SDK, it is older than `min_sdk`, or no
+    /// version runs on it.
     fn dotnet_tool_version(
         &self,
         spec: &ToolSpec,
-        package: &str,
+        options: DotnetToolOptions,
+        langs: &[LanguageConfig],
         dotnet: &Path,
         cancel: &CancellationToken,
         emit: Emit,
     ) -> IdeResult<Option<String>> {
         let mut c = self.command(dotnet);
         c.arg("--list-sdks");
+        let DotnetToolOptions { package, prerelease, min_sdk } = options;
         let Some((true, out)) = run_quiet(c, Duration::from_secs(20)) else { return Ok(None) };
         let Some(sdk) = dotnet::newest_sdk(&out) else {
             return Err(IdeError::unavailable(format!(
@@ -1249,7 +1309,31 @@ impl Tools {
                 dotnet::SDK_DOWNLOAD_URL
             )));
         };
-        let pick = Http::new(&self.system_path)
+        if sdk.major < min_sdk {
+            // An alternative server for the same files that this SDK can install.
+            let instead = usages(langs)
+                .get(spec.name)
+                .into_iter()
+                .flat_map(|u| u.alternatives.iter())
+                .filter(|name| *name != spec.name)
+                .filter_map(|name| registry::find(name))
+                .find(|alt| matches!(alt.method, Method::DotnetTool { min_sdk, .. } if min_sdk <= sdk.major))
+                .map(|alt| format!(", or install {}, which runs on it", alt.display))
+                .unwrap_or_default();
+            return Err(IdeError::unavailable(format!(
+                "{} needs the .NET {min_sdk} SDK or newer; found {}. Install it from {}{instead}",
+                spec.display,
+                sdk.version,
+                dotnet::SDK_DOWNLOAD_URL
+            )));
+        }
+        // nuget.org's version index used below lists SemVer 1 versions only, which leaves out
+        // most prereleases: let `--prerelease` pick the newest one.
+        if prerelease {
+            return Ok(None);
+        }
+        let pick = self
+            .http()
             .and_then(|http| dotnet::pick_tool_version(package, sdk.major, |url| http.get_text(url, cancel)));
         match pick {
             Ok(dotnet::ToolPick::Latest) => Ok(None),
@@ -1463,6 +1547,12 @@ impl Tools {
                 sources::openvsx_pick(&json, assets, self.platform)
             }
             ReleaseSource::MavenCentral { group, artifact } => {
+                if self.downloads.configured_registries_only {
+                    return Err(IdeError::unavailable(format!(
+                        "{group}:{artifact} is downloaded from Maven Central, and Settings › Tools › Download Mirrors \
+                         allows only the configured package registries"
+                    )));
+                }
                 let xml = http.get_text(&sources::maven_metadata_url(group, artifact), cancel)?;
                 sources::maven_pick(group, artifact, &xml)
             }
@@ -1535,7 +1625,7 @@ impl Tools {
         cancel: &CancellationToken,
         emit: Emit,
     ) -> IdeResult<()> {
-        let http = Http::new(&self.system_path)?;
+        let http = self.http()?;
         let message = match source {
             ReleaseSource::GitHubTag { tag, .. } => format!("Resolving release {tag}…"),
             _ => "Resolving the latest release…".into(),
@@ -1676,7 +1766,7 @@ impl Tools {
     fn latest_version(&self, method: Method, cancel: &CancellationToken) -> IdeResult<Option<String>> {
         match method {
             Method::Release { source, assets, .. } => {
-                let http = Http::new(&self.system_path)?;
+                let http = self.http()?;
                 Ok(Some(self.resolve_release(&http, source, assets, cancel)?.version))
             }
             Method::Npm { packages } => {
@@ -1690,7 +1780,7 @@ impl Tools {
                 // on a slow registry takes several seconds per package, more when run side by side.
                 let out = match view(&[]) {
                     Some((true, out)) => Some(out),
-                    Some((false, out)) if is_npm_registry_miss(&out) => {
+                    Some((false, out)) if !self.downloads.configured_registries_only && is_npm_registry_miss(&out) => {
                         let extra = npm_public_registry_args([packages[0]], pnpm);
                         view(&extra).and_then(|(ok, retry)| ok.then_some(retry))
                     }
@@ -1698,7 +1788,10 @@ impl Tools {
                 };
                 match out {
                     Some(out) => Ok(out.lines().map(str::trim).rfind(|l| !l.is_empty()).map(String::from)),
-                    None => Err(IdeError::unavailable(format!("cannot look up the latest {}", packages[0]))),
+                    None => Err(IdeError::unavailable(format!(
+                        "cannot look up the latest {} with npm (it uses the registry of the npm configuration: `npm config get registry`)",
+                        packages[0]
+                    ))),
                 }
             }
             _ => Ok(None),
@@ -1829,6 +1922,11 @@ fn fetch_verified(
             });
         }
         let attempt = http.download(&candidate.url, &archive, dl.size, cancel, emit);
+        if let Some(mirror) = &candidate.mirror
+            && attempt.as_ref().err().is_none_or(|e| e.kind != ErrorKind::Cancelled)
+        {
+            mirror::report(mirror, attempt.is_ok());
+        }
         match attempt {
             Ok(()) => match check_sha256(&archive, dl, expected.as_deref(), candidate.mirror.is_some(), emit) {
                 Ok(()) => {

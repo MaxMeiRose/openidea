@@ -3,6 +3,7 @@
  * (threads, frames, locals) after each stop.
  */
 import { tx } from "@/platform/i18n";
+import { logError } from "@/platform/errorLog";
 import { workflowSettings } from "@/platform/workflowSettings";
 import { executeAction, getAction } from "@/platform/actions";
 import { create } from "zustand";
@@ -20,6 +21,7 @@ import {
   type LaunchConfig,
   type RunId,
   type RunConfig,
+  type Scope,
   type StackFrame,
   type ThreadInfo,
   type Variable,
@@ -59,6 +61,7 @@ import { mergePorts, startedPorts } from "@/platform/serverPort";
 import { startFailureMessage } from "./startFailure";
 import { evaluateWithImports, forgetImports } from "./classImports";
 import { JAVA_ADAPTER } from "./java";
+import { listensAgain, reconnects, remoteWaitingNote } from "./remote";
 import { isTracing, markTraceStop } from "./streams/streamStore";
 
 export type SessionStatus = "starting" | "running" | "paused" | "stopping" | "terminated";
@@ -101,6 +104,8 @@ export interface DebugSession {
   threads: ThreadInfo[];
   selectedThread: number | null;
   frames: StackFrame[];
+  /** Why the selected thread's frames could not be loaded (Threads & Variables offers a retry). */
+  framesError?: string | null;
   selectedFrame: number | null;
   /** Breakpoint hits in this session. */
   hits: number;
@@ -216,7 +221,7 @@ export const useExecutionPoint = create<ExecutionPoint>(() => ({
 /** Console buffer: at most this many physical lines per session. */
 const MAX_CONSOLE_LINES = 50_000;
 /** Longer lines are broken up, as in the Run console, so one blob can't stall rendering. */
-const MAX_LINE_LENGTH = 8_000;
+export const MAX_LINE_LENGTH = 8_000;
 /**
  * Output of one session waiting for the next frame, in characters. A program printing faster
  * than the console parses keeps only the newest output (the rest would be trimmed anyway), so
@@ -361,23 +366,47 @@ function ownSession(id: DebugSessionId, event: DebugEvent): DebugSession | null 
   // of a forgotten session, though its id may be one (another backend numbers from 1 again).
   if (owned.has(id) && event.kind !== "started") return null;
   if (event.kind === "started" && event.parent != null) {
-    if (!st.sessions[event.parent]) return null;
-    return adoptSession(id, { name: event.name, adapter: event.adapter, parent: event.parent });
+    const parent = st.sessions[event.parent];
+    if (!parent) return null;
+    const child = adoptSession(id, { name: event.name, adapter: event.adapter, parent: event.parent });
+    // A process attached again after its restart takes the finished one's place (one tab, its output kept).
+    if (reconnects(rootOf(parent).runConfig))
+      for (const s of Object.values(st.sessions)) {
+        if (s.parent !== event.parent || isLive(s)) continue;
+        flushConsoleOutput();
+        useDebug.setState((cur) => ({
+          console: { ...cur.console, [id]: [...(cur.console[s.id] ?? []), ...(cur.console[id] ?? [])] },
+        }));
+        removeSession(s.id);
+      }
+    return child;
   }
   if (pendingStarts === 0) return null;
   provisional.add(id);
   // The new root session takes the tab it replaces now, not once `debugStart` returns.
   const replaced = pendingReplacements[0];
-  const slot = replaced ? { tabOrder: replaced.tabOrder, pinned: replaced.pinned } : {};
+  // A Python Debug Server's `debugStart` returns once a program connects: until then it is starting.
+  // The start this session belongs to (by name): a server still waiting must not lend its configuration.
+  const at = event.kind === "started" ? pendingConfigs.findIndex((c) => c.name === event.name) : -1;
+  const rc = at >= 0 ? pendingConfigs.splice(at, 1)[0]!.runConfig : undefined;
+  const waiting = listensAgain(rc) ? { runConfig: rc, status: "starting" as const } : {};
+  const slot = { ...waiting, ...(replaced ? { tabOrder: replaced.tabOrder, pinned: replaced.pinned } : {}) };
   const s =
     event.kind === "started"
       ? adoptSession(id, { name: event.name, adapter: event.adapter, ...slot })
       : adoptSession(id, slot);
   if (replaced) {
+    // Listening again for the next program keeps the output of the previous ones.
+    const previous = replaced.session;
+    if (waiting.runConfig && previous != null)
+      useDebug.setState((cur) => ({
+        console: { ...cur.console, [id]: [...(cur.console[previous] ?? []), ...(cur.console[id] ?? [])] },
+      }));
     takeReplacement(replaced);
     useDebug.setState({ active: id });
     publishContext();
   }
+  if (waiting.runConfig) appendConsole(id, "system", `${remoteWaitingNote(rc, false, true)}\n`);
   return s;
 }
 
@@ -422,6 +451,8 @@ interface ReplacedTab {
 
 /** Finished tabs whose starting replacements have no session yet, oldest start first. */
 const pendingReplacements: ReplacedTab[] = [];
+/** The run configurations of starts in flight, oldest first. */
+const pendingConfigs: { name: string; runConfig?: RunConfig }[] = [];
 
 /** The new session is shown: the finished tab it replaces gives way. */
 function takeReplacement(r: ReplacedTab | undefined) {
@@ -998,6 +1029,8 @@ export async function startSession(
     rerunnable?: boolean;
     /** `false`: keep the current tool window (the Services panel starts debuggers in place). */
     show?: boolean;
+    /** Starts the backend session instead of `debugStart` (a notebook kernel's debugger). */
+    start?: () => Promise<DebugSessionId>;
   } = {},
 ): Promise<DebugSessionId | null> {
   if (!isTauri()) {
@@ -1031,7 +1064,13 @@ export async function startSession(
     await flushBreakpoints();
     options.preparation?.signal.throwIfAborted();
     const adapterStarted = performance.now();
-    const id = await call(commands.debugStart(launch));
+    const pending = { name: launch.name, runConfig: options.runConfig };
+    pendingConfigs.push(pending);
+    const id = await (options.start?.() ?? call(commands.debugStart(launch))).finally(() => {
+      // Its session took the entry when it was announced, unless it never was.
+      const at = pendingConfigs.indexOf(pending);
+      if (at >= 0) pendingConfigs.splice(at, 1);
+    });
     console.info("Debug adapter started", { name: launch.name, ms: performance.now() - adapterStarted });
     owned.add(id);
     if (afterDetach && !options.preparation) replaced = replaceFinished(launch.name, options.runConfig?.id);
@@ -1322,8 +1361,18 @@ export function topFrame(frames: StackFrame[]): StackFrame | null {
   return frames.find((f) => f.path && f.presentationHint !== "label") ?? frames[0] ?? null;
 }
 
+/** Sessions whose next stop ends an instruction step: it selects the frame that holds the program counter. */
+const instructionSteps = new Set<DebugSessionId>();
+
+/** The step about to be sent moves by one instruction (`false`: it was not sent after all). */
+export function markInstructionStep(id: DebugSessionId, on: boolean) {
+  if (on) instructionSteps.add(id);
+  else instructionSteps.delete(id);
+}
+
 function markTerminated(id: DebugSessionId) {
   stopTaskbarFlash();
+  instructionSteps.delete(id);
   forgetImports(id);
   const page = serverPages.get(id)?.page;
   if (serverPages.delete(id) && page != null) void stopSession(page);
@@ -1377,19 +1426,25 @@ export function selectFrame(id: DebugSessionId, frameId: number, reveal = true) 
   void loadLocals(id, frameId);
 }
 
-/** `newStop`: false when returning to an earlier stop, whose breakpoint hit was handled when it happened. */
-async function loadFrames(id: DebugSessionId, threadId: number, reveal: boolean, newStop = true) {
+/**
+ * `newStop`: false when returning to an earlier stop, whose breakpoint hit was handled when it happened.
+ * `exact`: select the innermost frame even without source (after an instruction step into a library).
+ */
+async function loadFrames(id: DebugSessionId, threadId: number, reveal: boolean, newStop = true, exact = false) {
+  if (useDebug.getState().sessions[id]?.framesError) patch(id, { framesError: null });
   const before = useDebug.getState().sessions[id];
   let frames: StackFrame[] = [];
+  let framesError: string | null = null;
   try {
     frames = await call(commands.debugStackTrace(id, threadId));
   } catch (e) {
-    console.warn("stackTrace failed", e);
+    logError("Debugger stack trace", e);
+    framesError = e instanceof Error ? e.message : String(e);
   }
   const s = useDebug.getState().sessions[id];
   if (!s || s.status !== "paused" || s.selectedThread !== threadId || s.frames !== before?.frames) return;
-  patch(id, { frames });
-  const top = topFrame(frames);
+  patch(id, { frames, framesError });
+  const top = exact ? (frames[0] ?? null) : topFrame(frames);
   if (newStop && top?.path && (s.stopReason === "breakpoint" || s.stopReason === "function breakpoint")) {
     void logSuspendingHit(id, top);
     consumeTemporary(top.path, top.line);
@@ -1424,22 +1479,48 @@ async function loadThreads(id: DebugSessionId) {
   }
 }
 
+export interface FrameLocals {
+  scopes: Scope[];
+  /** Variables of the first non-expensive scope. */
+  locals: Variable[];
+}
+
+let frameLocalsMemo: { key: string; frames: readonly StackFrame[] | undefined; value: Promise<FrameLocals> } | null =
+  null;
+
+/**
+ * Scopes and first-scope variables of `frameId` at the current stop. Inline values and the Variables view
+ * ask for the same frame on every stop; they share one request, since an adapter may take seconds to
+ * format a large local (#6170).
+ */
+export function frameLocals(id: DebugSessionId, frameId: number): Promise<FrameLocals> {
+  const { stopSeq, variablesEpoch, sessions } = useDebug.getState();
+  const key = `${id}:${frameId}:${stopSeq}:${variablesEpoch}`;
+  // Every stop loads a new stack: a stop counter that starts over cannot hand out an old answer.
+  const frames = sessions[id]?.frames;
+  if (frameLocalsMemo?.key !== key || frameLocalsMemo.frames !== frames) {
+    const value = (async () => {
+      const scopes = await call(commands.debugScopes(id, frameId));
+      const scope = scopes.find((sc) => !sc.expensive);
+      const locals = scope ? await call(commands.debugVariables(id, scope.variablesReference)) : [];
+      return { scopes, locals };
+    })();
+    frameLocalsMemo = { key, frames, value };
+  }
+  return frameLocalsMemo.value;
+}
+
 /** Locals of `frameId` (first non-expensive scope) for inline values. */
 async function loadLocals(id: DebugSessionId, frameId: number) {
   const frames = useDebug.getState().sessions[id]?.frames;
   const values: Record<string, string> = Object.create(null);
   const variables: Record<string, Variable> = Object.create(null);
   try {
-    const scopes = await call(commands.debugScopes(id, frameId));
-    const scope = scopes.find((sc) => !sc.expensive);
-    if (scope) {
-      const vars = await call(commands.debugVariables(id, scope.variablesReference));
-      for (const v of vars)
-        if (v.name && !Object.hasOwn(values, v.name)) {
-          values[v.name] = v.value;
-          variables[v.name] = v;
-        }
-    }
+    for (const v of (await frameLocals(id, frameId)).locals)
+      if (v.name && !Object.hasOwn(values, v.name)) {
+        values[v.name] = v.value;
+        variables[v.name] = v;
+      }
   } catch {
     // No inline values.
   }
@@ -1661,7 +1742,13 @@ export function handleDebugEvent(id: DebugSessionId, event: DebugEvent) {
       updateExecutionPoint();
       void loadThreads(id);
       // The stop a stream trace ends in would bring the source tab over the trace tab that shows its result.
-      void loadFrames(id, event.threadId, !markTraceStop(id, event.threadId, s.stops + 1));
+      void loadFrames(
+        id,
+        event.threadId,
+        !markTraceStop(id, event.threadId, s.stops + 1),
+        true,
+        instructionSteps.delete(id),
+      );
       const dbg = workflowSettings().debugger;
       try {
         // A session debugged in place from Services shows its debugger there (#4773).
@@ -1731,9 +1818,15 @@ export function handleDebugEvent(id: DebugSessionId, event: DebugEvent) {
       patch(id, { exitCode: event.code });
       appendConsole(id, "system", `\nProcess finished with exit code ${event.code}\n`);
       break;
-    case "terminated":
+    case "terminated": {
+      // The connected program ended by itself (not Stop, not a wait cancelled or failed):
+      // a Python Debug Server waits for the next one.
+      const connected = s.status === "running" || s.status === "paused";
+      const again = s.parent == null && connected && listensAgain(s.runConfig) && !rerunning.has(id);
       markTerminated(id);
+      if (again) void rerunSession(id);
       break;
+    }
     case "capabilities":
       void loadCapabilities(id);
       break;

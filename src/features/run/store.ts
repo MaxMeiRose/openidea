@@ -56,15 +56,26 @@ import {
 import { PluginTestOutput } from "./testing/plugin";
 import { GoTestOutput } from "./testing/go";
 import { RecordsOutput } from "./testing/records";
+import { SwiftTestOutput } from "./testing/swift";
 import { DotnetReports } from "./testing/dotnet";
+import { XcodeReports, xcresultEvents } from "./testing/xcode";
 import { moveToReportedClasses } from "./testing/jvm";
 import { RubyTestOutput } from "./testing/ruby";
 import { TeamcityOutput } from "./testing/teamcity";
 import type { TestStdout } from "./testing/types";
 import { flutterMachineOutput, isFlutterMachineRun } from "./flutterMachine";
 import { recordTestStates } from "./testing/states";
+import { packageScript, watchLaunch } from "./testing/watch";
 import { failedTestPaths, leafTestPaths, rerunFailedConfigs, testsConfigs } from "./testing/rerun";
 import { testsBySubproject } from "./testing/gradleSubprojects";
+import {
+  snapshotFailures,
+  snapshotRunner,
+  snapshotTestConfigs,
+  snapshotUpdateArgs,
+  targetNodes,
+} from "./testing/snapshots";
+import type { StateQuery } from "./testing/states";
 import { buildCMake, isCMakeBuild } from "./cmake";
 import { compoundChildren } from "./configs";
 import { remoteLabel, startWithRemedies } from "./remote";
@@ -112,12 +123,15 @@ export interface RunSession {
   pinned?: boolean;
   /** Commit checks own these tabs so their output stays available for review. */
   backgroundCheck?: boolean;
+  /** Jest / Vitest watch mode: the process reruns the tests after each edit. */
+  watching?: boolean;
 }
 
 interface SessionRuntime {
   /** Explicitly shown in Run by the user; subsequent output keeps that choice. */
   consoleInRun?: boolean;
   dotnetReports?: DotnetReports;
+  xcodeReports?: XcodeReports;
   resolveRequest?: { id: RequestId; controller: AbortController };
   console: ConsoleModel;
   tests: TestResults | null;
@@ -125,6 +139,8 @@ interface SessionRuntime {
   pluginTests: PluginTestOutput | null;
   /** Machine-readable stdout (`go test -json`, `--teamcity`, the Ruby reporter): fed to the parser, shown decoded. */
   stdout: TestStdout | null;
+  /** "Show console when a message is printed to stderr", for stderr decoded from `stdout` (`testStdErr`). */
+  onDecodedStderr?: () => void;
   queue: OutputChunk[];
   /**
    * rAF id while the page is visible, timeout id while hidden (rAF pauses in
@@ -137,6 +153,8 @@ interface SessionRuntime {
   generation: number;
   /** Called with every complete output line (e.g. waiting for a JDWP agent). */
   lineListeners: Array<(text: string) => void>;
+  /** Called with every line the IDE printed itself (`OutputChunk::System`). */
+  systemListeners: Array<(text: string) => void>;
   /** Called with output as shown (the Debug console of a debugger attached to this process). */
   outputListeners: Set<OutputListener>;
   /** Called once the process exited (run executors: collect a coverage report…). */
@@ -694,10 +712,12 @@ function flush(sessionId: string) {
   rt.flushedAt = performance.now();
   const chunks = rt.queue.splice(0);
   for (const c of chunks) {
-    const text = c.kind === "stdout" && rt.stdout ? rt.stdout.feed(c.text) : c.text;
-    if (!text) continue;
-    rt.console.append({ ...c, text });
-    for (const l of rt.outputListeners) l(c.kind, text);
+    for (const shown of c.kind === "stdout" && rt.stdout ? rt.stdout.feed(c.text) : [c]) {
+      if (!shown.text) continue;
+      rt.console.append(shown);
+      for (const l of rt.outputListeners) l(shown.kind, shown.text);
+      if (shown.kind === "stderr" && c.kind === "stdout") rt.onDecodedStderr?.();
+    }
   }
   bump(sessionId);
 }
@@ -793,22 +813,33 @@ function newRuntime(config: RunConfig): SessionRuntime {
         })
       : null;
   const parser = pluginTests ? null : builtIn;
+  // A watch cycle's end records the test states like a finished run (gutter icons).
+  const applyTests = (events: TestEvent[]) => {
+    tests!.apply(events);
+    if (events.some((e) => e.type === "end")) recordTestStates(tests!);
+  };
   const feed = (line: string) => {
-    if (tests && parser) tests.apply(parser.feed(line));
+    if (tests && parser) applyTests(parser.feed(line));
   };
   const framework = tests && parser ? frameworkFor(config) : null;
   // PHPUnit `--teamcity` and Gradle's test init script report through service messages, Minitest,
-  // node:test and Mocha through the IDE's own reporters (RSpec has none: its progress dots must show as they come).
+  // node:test, Mocha, Jasmine and Python's unittest and doctest through the IDE's own reporters (RSpec has none: its progress dots must show as they come).
   const stdout =
     framework === "go"
       ? new GoTestOutput(feed)
-      : framework === "phpunit" || framework === "jvm"
-        ? new TeamcityOutput(feed, framework === "jvm")
+      : framework === "phpunit" || framework === "jvm" || framework === "cypress" // Cypress: its `teamcity` reporter
+        ? new TeamcityOutput(feed, framework !== "phpunit")
         : framework === "ruby" && config.kind !== "rspec"
           ? new RubyTestOutput(feed)
-          : framework === "node-test" || framework === "mocha"
+          : framework === "node-test" ||
+              framework === "mocha" ||
+              framework === "jasmine" ||
+              framework === "python-unittest" ||
+              framework === "python-doctest"
             ? new RecordsOutput(feed)
-            : null;
+            : framework === "swift" // Swift Testing's event stream
+              ? new SwiftTestOutput(feed)
+              : null;
   const runtime: SessionRuntime = {
     stdout,
     tests,
@@ -818,9 +849,11 @@ function newRuntime(config: RunConfig): SessionRuntime {
       maxChars: consoleCharLimit(),
       onLine: (text, kind) => {
         if (pluginTests && kind !== "system") pluginTests.feed(text);
-        if (parser && tests && kind !== "system" && !(kind === "stdout" && stdout)) tests.apply(parser.feed(text));
+        if (parser && tests && kind !== "system" && !(kind === "stdout" && stdout)) applyTests(parser.feed(text));
         if (kind !== "system") for (const l of runtime.lineListeners) l(text);
+        else for (const l of runtime.systemListeners) l(text);
         if (kind !== "system") runtime.dotnetReports?.feed(text);
+        if (kind !== "system") runtime.xcodeReports?.feed(text);
       },
     }),
     queue: [],
@@ -828,6 +861,7 @@ function newRuntime(config: RunConfig): SessionRuntime {
     flushedAt: -Infinity,
     generation: 0,
     lineListeners: [],
+    systemListeners: [],
     outputListeners: new Set(),
     input: "",
     terminal: null,
@@ -912,6 +946,8 @@ interface StartRunOptions {
   launch?: RunConfig;
   /** Every output line of this run. */
   onLine?: (text: string) => void;
+  /** Every line the IDE printed in this run's console (the command line, a debug run's notes). */
+  onSystemLine?: (text: string) => void;
   /** The process exited. */
   onExit?: (exitCode: number | null, stopped: boolean) => void;
   /** Before launch tasks already ran (or must not run). */
@@ -1049,6 +1085,7 @@ async function startRunIn(
       httpPort: undefined,
       serverPorts: undefined,
       backgroundCheck: undefined,
+      watching: undefined,
     };
     const updated = session;
     useRun.setState((s) => ({
@@ -1085,6 +1122,7 @@ async function startRunIn(
   check?.own(sessionId);
   check?.signal.throwIfAborted();
   if (options.onLine) rt.lineListeners.push(options.onLine);
+  if (options.onSystemLine) rt.systemListeners.push(options.onSystemLine);
   let browserOpened = false;
   rt.lineListeners.push((line) => {
     if (runtimes.get(sessionId)?.generation !== generation) return;
@@ -1126,6 +1164,7 @@ async function startRunIn(
     return getSession(sessionId) ?? null;
   }
 
+  rt.onDecodedStderr = !check && config.showOnStderr ? () => revealSession(sessionId) : undefined;
   const channel = new Channel<OutputChunk>();
   channel.onmessage = (chunk) => {
     if (runtimes.get(sessionId)?.generation !== generation) return;
@@ -1138,6 +1177,20 @@ async function startRunIn(
   };
   try {
     let launch = options.launch ?? config;
+    // Jest / Vitest "Watch for changes". Debug and derived runs (Rerun Failed, selected tests,
+    // Update Snapshot) run the tests once.
+    if (!options.launch && !baseConfig && launch.watch && launch.isTest && frameworkFor(launch) === "js") {
+      const watched = watchLaunch(launch, await packageScript(launch));
+      if (runtimes.get(sessionId)?.generation !== generation) return getSession(sessionId) ?? null;
+      if (watched) {
+        launch = watched;
+        patchSession(sessionId, { watching: true });
+      } else
+        enqueue(sessionId, {
+          kind: "system",
+          text: tx`Watch mode needs a command or script that ends with Jest or Vitest: the tests run once.\n`,
+        });
+    }
     // A Maven/Gradle configuration's own command is its build; Rebuild adds clean.
     if (!options.launch) launch = applyBuildPolicyToCommand(launch);
     // "Build and run using: Gradle": the module's Gradle build compiles and launches it.
@@ -1156,7 +1209,10 @@ async function startRunIn(
       }
       launch = resolved;
     }
-    const prepare = typeFor(launch.kind)?.prepareLaunch;
+    // `npm run` scripts running Cypress pass the test selection the way the installed Cypress takes it, too.
+    const prepare =
+      typeFor(launch.kind)?.prepareLaunch ??
+      (frameworkFor(launch) === "cypress" ? typeFor("cypress")?.prepareLaunch : undefined);
     if (prepare) {
       launch = await prepare(launch);
       if (!check && launch.kind === "tomcat") useRun.setState({ activeSession: sessionId });
@@ -1175,10 +1231,20 @@ async function startRunIn(
         : launch.isTest
           ? await gradleTestLaunch(withTestReporting(launch))
           : await gradleBootLaunch(launch);
+    if (
+      started.isTest &&
+      !started.target &&
+      started.testRunner == null &&
+      started.params?.framework !== "plugin" &&
+      frameworkFor(config) === "jvm"
+    ) {
+      started = { ...started, testRunner: "jvm" };
+    }
     if (launch.isTest && frameworkFor(launch) === "dotnet" && launch.params?.framework !== "plugin") {
       rt.dotnetReports = new DotnetReports();
       started = rt.dotnetReports.launch(started);
     }
+    if (launch.isTest && frameworkFor(launch) === "xcode") rt.xcodeReports = new XcodeReports();
     if (runtimes.get(sessionId)?.generation !== generation) return getSession(sessionId) ?? null;
     const agentNote = await remoteJavaAgentNote(started);
     if (runtimes.get(sessionId)?.generation !== generation || getSession(sessionId)?.stopped)
@@ -1327,10 +1393,7 @@ function finishSession(sessionId: string, code: number | null) {
     void (async () => {
       if (runtimes.get(sessionId) !== rt) return;
       flush(sessionId);
-      if (rt.stdout) {
-        const text = rt.stdout.end();
-        if (text) rt.console.append({ kind: "stdout", text });
-      }
+      if (rt.stdout) for (const shown of rt.stdout.end()) rt.console.append(shown);
       rt.console.flush();
       await rt.pluginTests?.end();
       if (runtimes.get(sessionId) !== rt) return;
@@ -1343,6 +1406,15 @@ function finishSession(sessionId: string, code: number | null) {
             rt.tests.apply(events);
           } catch (e) {
             rt.console.append({ kind: "system", text: tx`Could not read .NET test results: ${String(e)}\n` });
+          }
+        }
+        if (rt.xcodeReports?.bundle) {
+          try {
+            const events = xcresultEvents(await call(commands.runXcodeTestResults(rt.xcodeReports.bundle)));
+            if (runtimes.get(sessionId) !== rt) return;
+            rt.tests.apply(events);
+          } catch (e) {
+            rt.console.append({ kind: "system", text: tx`Could not read Xcode test results: ${String(e)}\n` });
           }
         }
         // Surefire / Gradle print only failures and class totals: per-test results come from the XML reports.
@@ -1382,8 +1454,10 @@ function finishSession(sessionId: string, code: number | null) {
 async function jvmReports(session: RunSession): Promise<TestCaseReport[]> {
   if (!isTauri()) return [];
   try {
-    // Report files are written during the run; allow for coarse file-system timestamps.
-    return await call(commands.runTestReports(session.config.cwd ?? null, session.startedAt - 2000));
+    const { target, cwd } = session.config;
+    const run = target ? null : session.runId;
+    // Older hosts and runs without a snapshot use the existing coarse timestamp allowance.
+    return await call(commands.runTestReports(cwd ?? null, session.startedAt - 2000, run));
   } catch {
     return [];
   }
@@ -1672,6 +1746,14 @@ export function configRemoved(id: string): boolean {
   return listedConfigIds.has(id) && !useRun.getState().configs.some((c) => c.id === id);
 }
 
+/** "Rerun Automatically": a Jest / Vitest run in watch mode in the same tab; off stops the watcher. */
+export function toggleRerunAutomatically(sessionId: string) {
+  const session = getSession(sessionId);
+  if (!session) return;
+  if (session.watching && isLive(session)) void stopSession(sessionId);
+  else void startRun({ ...baseConfigOf(session), watch: true }, sessionId);
+}
+
 export function rerunSession(sessionId: string) {
   const session = getSession(sessionId);
   if (session) void startRun(rerunConfig(session), sessionId, session.baseConfig && baseConfigOf(session));
@@ -1762,6 +1844,68 @@ export function canRunSelectedTests(sessionId: string, nodeIds: readonly string[
   return selection instanceof Promise ? selection.then((configs) => configs.length > 0) : selection.length > 0;
 }
 
+/** The snapshot mismatches among (or under) a session's test-tree nodes that its configuration can update. */
+function snapshotSelection(sessionId: string, nodeIds: readonly string[]) {
+  const session = getSession(sessionId);
+  const tests = runtimes.get(sessionId)?.tests;
+  if (!session || !tests || isLive(session)) return null;
+  const nodes = snapshotFailures(nodeIds.map((id) => tests.get(id)).filter((n) => !!n));
+  const paths = nodes.map((n) => n.path);
+  const base = baseConfigOf(session);
+  const name = nodes.length === 1 ? nodes[0]!.name : `${nodes.length} tests`;
+  const configs = snapshotTestConfigs(base, paths, name);
+  if (!configs.length) return null;
+  const update = snapshotUpdateArgs(
+    base,
+    paths,
+    nodes.some((n) => snapshotRunner(n) === "jest"),
+  );
+  return { session, base, paths, configs, update };
+}
+
+/** Whether Update Snapshot applies to this test-tree selection (Jest / Vitest snapshot mismatches). */
+export function canUpdateSnapshots(sessionId: string, nodeIds: readonly string[]): boolean {
+  return snapshotSelection(sessionId, nodeIds) !== null;
+}
+
+/** "Update Snapshot": reruns the selection's snapshot mismatches with `-u` in the same tab. */
+export async function updateSnapshots(sessionId: string, nodeIds: readonly string[]): Promise<boolean> {
+  const selection = snapshotSelection(sessionId, nodeIds);
+  if (!selection) return false;
+  const { session, base, paths, configs, update } = selection;
+  const derived = await Promise.all(configs.map((c) => testsBySubproject(c, paths)));
+  if (getSession(sessionId) !== session || isLive(session)) return false;
+  derived.forEach(
+    (config, index) => void startSnapshotUpdate(config, update, index === 0 ? sessionId : undefined, base),
+  );
+  return true;
+}
+
+/** Runs `config` with `update`, then keeps the tab's configuration without it: its Rerun runs the tests, not another update. */
+async function startSnapshotUpdate(config: RunConfig, update: string[], reuse: string | undefined, base: RunConfig) {
+  const started = await startRun({ ...config, args: [...config.args, ...update] }, reuse, base);
+  const current = started && getSession(started.id);
+  if (!current || current.startedAt !== started.startedAt) return;
+  const args = current.config.args;
+  if (args.slice(-update.length).join("\0") === update.join("\0"))
+    patchSession(current.id, { config: { ...current.config, args: args.slice(0, -update.length) } });
+}
+
+/** The snapshot mismatches of a gutter target in the newest finished session with a result for it. */
+export function snapshotFailuresAt(query: StateQuery): { sessionId: string; nodeIds: string[] } | null {
+  const sessions = [...useRun.getState().sessions].sort((a, b) => b.startedAt - a.startedAt);
+  for (const session of sessions) {
+    const tests = runtimes.get(session.id)?.tests;
+    const matched = tests ? targetNodes(tests.roots, query) : [];
+    if (!matched.length) continue;
+    const nodeIds = snapshotFailures(matched).map((n) => n.id);
+    return !isLive(session) && nodeIds.length && canUpdateSnapshots(session.id, nodeIds)
+      ? { sessionId: session.id, nodeIds }
+      : null;
+  }
+  return null;
+}
+
 /** Whether the console takes typed input: the process runs and its stdin is open. */
 export function acceptsInput(session: RunSession): boolean {
   return session.status === "running" && session.runId !== null && !session.stdinClosed;
@@ -1824,8 +1968,11 @@ export async function closeStdin(sessionId: string): Promise<void> {
 }
 
 export function clearConsole(sessionId: string) {
-  runtimes.get(sessionId)?.console.clear();
-  runtimes.get(sessionId)?.terminal?.clear();
+  const rt = runtimes.get(sessionId);
+  rt?.console.clear();
+  rt?.terminal?.clear();
+  // A selected test shows its own captured output, so that goes too (as in IDEA).
+  rt?.tests?.clearOutput();
   bump(sessionId);
 }
 

@@ -267,23 +267,39 @@ impl crate::Host {
             if let Some(phpstan) = &project.phpstan {
                 phpstan.interrupt();
             }
+            if let Some(swiftlint) = &project.swiftlint {
+                let docs = project.documents.open_documents();
+                swiftlint.trust_changed(trusted, docs.into_iter().filter_map(|d| project.documents.snapshot(d).ok()));
+            }
+            if let Some(watch) = &project.tsc_watch {
+                watch.apply(&self.runtime);
+            }
             if !trusted {
                 if let Some(plugins) = self.plugin_host() {
                     plugins.withdraw_project_run_targets(&project.root);
                 }
                 project.lsp.set_execution_allowed(false);
             }
+            // Before anything runs `git` (a `/usr/bin` shim that follows `DEVELOPER_DIR`): set or cleared.
+            crate::xcode_env::apply(&project);
             project.repos();
             if trusted {
                 if let Some(cmd) = self.environment.project_opened(&project.root, &project.sink) {
                     self.environment.spawn_post_start(cmd, project.root.clone(), project.sink.clone());
                 }
                 self.environment.direnv_opened(&project.root, &project.sink);
+                {
+                    let p = project.clone();
+                    self.runtime.spawn_blocking(move || {
+                        crate::github_auth::apply_to_project(&p);
+                    });
+                }
                 project.lsp.set_execution_allowed(true);
                 project.lsp.prewarm_java_configuration();
             } else {
                 self.environment.project_closed();
                 self.environment.direnv_closed(&project.root);
+                crate::github_auth::clear_project_env(&project);
                 project.agents.shutdown();
                 project.flutter.stop();
                 project.devtools.stop();
@@ -298,6 +314,7 @@ impl crate::Host {
                     .map(|(window, _)| window.clone())
                     .collect();
                 for window in windows {
+                    self.mcp_requests.withdraw(&window);
                     let requests = self.project_requests.write().remove(&window).unwrap_or_default();
                     for request in requests {
                         self.cancel_request(request);

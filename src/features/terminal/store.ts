@@ -68,6 +68,8 @@ export const useTerminals = create<TerminalState>(() => ({
 }));
 
 const sessions = new Map<string, TerminalSession>();
+/** Sessions whose tab stays when their program ends (`command.keepOpen`). */
+const keptOpen = new Set<string>();
 let seq = 0;
 
 export function getSession(key: string): TerminalSession | undefined {
@@ -125,7 +127,7 @@ function sessionOwner(): Pick<SessionOptions, "onChange" | "onFocus" | "onComple
     onCompletion: notifyCompletion,
     onExit: (k) => {
       const tab = tabOfSession(k);
-      if (!tab || !workflowSettings().terminal.closeOnExit) return;
+      if (!tab || keptOpen.has(k) || !workflowSettings().terminal.closeOnExit) return;
       // A session ending on its own only takes the caret back when the terminal had it: a
       // background shell exiting must not pull focus out of the editor.
       const focus = document.activeElement;
@@ -154,6 +156,7 @@ function createSession(
     ...sessionOwner(),
   });
   sessions.set(key, session);
+  if (command?.keepOpen) keptOpen.add(key);
   return session;
 }
 
@@ -165,6 +168,7 @@ function disposeSession(key: string, kill = true) {
   if (focus && session?.host?.contains(focus)) publishFocus(false);
   session?.dispose(kill);
   sessions.delete(key);
+  keptOpen.delete(key);
 }
 
 /** Next free default name: "Local", "Local (2)", … */
@@ -435,6 +439,18 @@ export async function requestCloseTab(id: string): Promise<boolean> {
   const tab = useTerminals.getState().tabs.find((x) => x.id === id);
   if (!tab || !(await confirmEndSessions([tab.session], tabTitle(tab, useTerminals.getState().sessions)))) return false;
   closeTab(id);
+  return true;
+}
+
+/**
+ * User-initiated Close Tab / Other Tabs / All Tabs: closes the tabs one after another,
+ * each confirming as Close Tab does; a running command the user keeps stops
+ * the rest. A tab that is gone by its turn (its shell exited) is skipped.
+ * Resolves true unless the user kept one open.
+ */
+export async function requestCloseTabs(ids: readonly string[]): Promise<boolean> {
+  const open = (id: string) => useTerminals.getState().tabs.some((t) => t.id === id);
+  for (const id of ids) if (open(id) && !(await requestCloseTab(id))) return false;
   return true;
 }
 

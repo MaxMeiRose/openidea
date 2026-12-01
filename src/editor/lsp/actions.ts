@@ -1,8 +1,16 @@
 /** Actions of the LSP editor layer (ids from keymaps/intellij-macos.ts). */
+import { gotoSourceDefinition, openProjectConfig, openTsServerLog, TYPESCRIPT_WHEN } from "./typescriptCommands";
 import { generateActionIcon, isGenerateAction } from "./generate";
 import type { EditorView } from "@codemirror/view";
 import { executeAction, registerActions, type Action } from "@/platform/actions";
-import { activeEditor, editorsFor, registerSaveParticipant, whenSynced, type TextEditorHandle } from "@/editor/api";
+import {
+  activeEditor,
+  editorsFor,
+  focusedCellEditor,
+  registerSaveParticipant,
+  whenSynced,
+  type TextEditorHandle,
+} from "@/editor/api";
 import { call, commands } from "@/platform/ipc";
 import { maybeEditorService } from "@/workbench/contributions";
 import { useProject } from "@/platform/project";
@@ -21,7 +29,7 @@ import { languageSemantics } from "./semantic";
 import { caretAnchor, openPopup } from "./popupStore";
 import { workflowSettings, type ActionsOnSaveValid } from "@/platform/workflowSettings";
 import { startRename } from "./rename";
-import { formatDocument, reformatDialog, type FormatResult } from "./format";
+import { fixRuffDocument, formatDocument, reformatDialog, type FormatResult } from "./format";
 import { showHint } from "./hint";
 import {
   refactorThis,
@@ -67,6 +75,13 @@ export const GENERATE_KEY_WHEN = GENERATE_LANGUAGES.map((id) => `editorLangId ==
 
 function withEditor(run: (view: EditorView) => unknown): Action["run"] {
   return () => {
+    // While a notebook cell editor has focus it is the editor the action runs in
+    // (the notebook publishes the editor context keys for it), never the last text tab.
+    const cell = focusedCellEditor();
+    if (cell) {
+      void run(cell);
+      return;
+    }
     const ed = activeEditor();
     if (!ed) return;
     void run(ed.view);
@@ -230,25 +245,39 @@ function editorAction(
   return { id, title, category, when: EDITOR_WHEN, run: withEditor(run), ...extra };
 }
 
-/** Whether saving a `language` file formats it: Format on save, or Run on save of an external formatter. */
+/**
+ * Whether saving a `language` file formats it: Format on save, or Run on save of an external
+ * formatter. dprint's covers any language its configuration does (the backend decides).
+ */
 export function formatsOnSave(settings: Settings | null, language: string): boolean {
-  const { prettier, oxfmt, biome, ruff, black } = validateLanguages(settings?.languages);
+  const { prettier, oxfmt, biome, dprint, ruff, black } = validateLanguages(settings?.languages);
+  // MDX follows the Markdown entry of the formatters' language lists (as in the backend).
+  const entry = language === "mdx" ? "markdown" : language;
   return (
     !!settings?.editor?.formatOnSave ||
+    dprint.runOnSave ||
     [prettier, oxfmt, biome, ruff, black].some(
-      (formatter) => formatter.runOnSave && formatter.languages.includes(language),
+      (formatter) => formatter.runOnSave && formatter.languages.includes(entry),
     )
   );
 }
 
-/** Format on save (settings.editor.formatOnSave), run by editor/core before writing. */
+/** Whether saving a Python file applies Ruff's safe lint fixes, independently of formatting. */
+export function ruffFixesOnSave(settings: Settings | null, language: string): boolean {
+  return language === "python" && validateLanguages(settings?.languages).ruff.fixOnSave;
+}
+
+/** Ruff safe fixes, then format on save, run by editor/core before writing the current text. */
 export function registerFormatOnSave(): () => void {
   return registerSaveParticipant({
     id: "lsp.formatOnSave",
     order: 50,
     beforeSave: async (ctx, handle) => {
-      if (!handle || ctx.readOnly || !formatsOnSave(useProject.getState().settings, ctx.language)) return;
-      await formatDocument(handle.view, { explicit: false, selectionOnly: false, onSave: true });
+      if (!handle || ctx.readOnly) return;
+      const settings = useProject.getState().settings;
+      if (ruffFixesOnSave(settings, ctx.language)) await fixRuffDocument(handle.view);
+      if (formatsOnSave(settings, ctx.language))
+        await formatDocument(handle.view, { explicit: false, selectionOnly: false, onSave: true });
     },
   });
 }
@@ -326,6 +355,13 @@ export function registerLspActions(): () => void {
       { keywords: ["format", "biome"] },
     ),
     editorAction(
+      "code.reformatWithDprint",
+      "Reformat with dprint",
+      "Code",
+      (v) => formatDocument(v, { explicit: true, tool: "dprint" }),
+      { keywords: ["format", "dprint"] },
+    ),
+    editorAction(
       "code.reformatWithRuff",
       "Reformat with Ruff",
       "Code",
@@ -400,6 +436,18 @@ export function registerLspActions(): () => void {
     editorAction("navigate.typeDeclaration", "Go to Type Declaration", "Navigate", (v) =>
       gotoTargets(v, "typeDefinition"),
     ),
+    editorAction("navigate.sourceDefinition", "Go to Source Definition", "Navigate", gotoSourceDefinition, {
+      when: `${EDITOR_WHEN} && (${TYPESCRIPT_WHEN})`,
+      keywords: ["implementation", "javascript", "node_modules", "d.ts"],
+    }),
+    editorAction("typescript.goToProjectConfig", "Go to Project Configuration", "TypeScript", openProjectConfig, {
+      when: `${EDITOR_WHEN} && (${TYPESCRIPT_WHEN})`,
+      keywords: ["tsconfig", "jsconfig"],
+    }),
+    editorAction("typescript.openTsServerLog", "Open TS Server Log", "TypeScript", openTsServerLog, {
+      when: `${EDITOR_WHEN} && (${TYPESCRIPT_WHEN})`,
+      keywords: ["tsserver", "vtsls", "log"],
+    }),
     editorAction("navigate.nextError", "Next Highlighted Error", "Navigate", (v) => gotoDiagnostic(v, 1)),
     editorAction("navigate.prevError", "Previous Highlighted Error", "Navigate", (v) => gotoDiagnostic(v, -1)),
     editorAction("code.showErrorDescription", "Error Description", "View", showErrorDescription, {
@@ -428,6 +476,9 @@ export function registerLspActions(): () => void {
       category: "Refactor",
       when: "projectOpen",
       run: ({ ctx }) => {
+        // A focused notebook cell is the editor here, like for Show Context Actions.
+        const cell = focusedCellEditor();
+        if (cell && evaluateWhen(EDITOR_WHEN, ctx)) return refactorThis(cell, startRename);
         const ed = activeEditor();
         if (ed && evaluateWhen(EDITOR_WHEN, ctx)) return refactorThis(ed.view, startRename);
         showNothingHere();
@@ -447,6 +498,9 @@ export function registerLspActions(): () => void {
     ),
     editorAction("refactor.extractInterface", "Extract Interface…", "Refactor", (v) =>
       runRefactoring(v, "extractInterface"),
+    ),
+    editorAction("refactor.extractTypeAlias", "Extract Type Alias…", "Refactor", (v) =>
+      runRefactoring(v, "extractTypeAlias"),
     ),
     editorAction("refactor.move", "Move…", "Refactor", (v) => runRefactoring(v, "move")),
     editorAction("refactor.changeSignature", "Change Signature…", "Refactor", (v) =>

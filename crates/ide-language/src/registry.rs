@@ -50,6 +50,8 @@ const BUILTIN: &[(&str, &str)] = &[
     ("ignore", include_str!("../../../languages/ignore.toml")),
     ("ini", include_str!("../../../languages/ini.toml")),
     ("java", include_str!("../../../languages/java.toml")),
+    ("jinja", include_str!("../../../languages/jinja.toml")),
+    ("jinja-html", include_str!("../../../languages/jinja-html.toml")),
     ("javascript", include_str!("../../../languages/javascript.toml")),
     ("javascriptreact", include_str!("../../../languages/javascriptreact.toml")),
     ("json", include_str!("../../../languages/json.toml")),
@@ -63,6 +65,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("lua", include_str!("../../../languages/lua.toml")),
     ("makefile", include_str!("../../../languages/makefile.toml")),
     ("markdown", include_str!("../../../languages/markdown.toml")),
+    ("mdx", include_str!("../../../languages/mdx.toml")),
     ("nix", include_str!("../../../languages/nix.toml")),
     ("objective-c", include_str!("../../../languages/objective-c.toml")),
     ("objective-cpp", include_str!("../../../languages/objective-cpp.toml")),
@@ -87,6 +90,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("slint", include_str!("../../../languages/slint.toml")),
     ("sql", include_str!("../../../languages/sql.toml")),
     ("svelte", include_str!("../../../languages/svelte.toml")),
+    ("strings", include_str!("../../../languages/strings.toml")),
     ("swift", include_str!("../../../languages/swift.toml")),
     ("terraform", include_str!("../../../languages/terraform.toml")),
     ("terraform-vars", include_str!("../../../languages/terraform-vars.toml")),
@@ -95,6 +99,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("typescriptreact", include_str!("../../../languages/typescriptreact.toml")),
     ("typst", include_str!("../../../languages/typst.toml")),
     ("vue", include_str!("../../../languages/vue.toml")),
+    ("xcconfig", include_str!("../../../languages/xcconfig.toml")),
     ("xml", include_str!("../../../languages/xml.toml")),
     ("yaml", include_str!("../../../languages/yaml.toml")),
     ("zig", include_str!("../../../languages/zig.toml")),
@@ -505,6 +510,7 @@ mod tests {
         "Java",
         "JavaScript",
         "Jinja",
+        "Jinja HTML",
         "JSON",
         "JSX",
         "LESS",
@@ -722,6 +728,21 @@ mod tests {
     }
 
     #[test]
+    fn java_analyzer_does_not_fill_empty_files() {
+        let reg = reg();
+        let java = reg.get(&LanguageId::new("java")).unwrap();
+        let analyzer = java.language_servers.iter().find(|s| s.name == "java-analyzer").unwrap();
+        assert_eq!(
+            analyzer
+                .initialization_options
+                .as_ref()
+                .and_then(|v| v.get("newFileTemplate"))
+                .and_then(toml::Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
     fn angular_server_joins_typescript_and_html_in_angular_projects() {
         let reg = reg();
         let names = |lang: &str| -> Vec<String> {
@@ -854,6 +875,23 @@ mod tests {
     }
 
     #[test]
+    fn sourcekit_lsp_serves_xcode_projects() {
+        let reg = reg();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["App/App.xcodeproj", "Suite/Suite.xcworkspace", "Bsp/.bsp", "Plain/Sources"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let cfg = reg.get(&LanguageId::new("swift")).unwrap();
+        let sourcekit = cfg.language_servers.iter().find(|s| s.name == "sourcekit-lsp").unwrap();
+        let served = |file: &str| crate::marked_root(Some(root), &root.join(file), &sourcekit.root_markers);
+        assert_eq!(served("App/Sources/View.swift"), Some(root.join("App")));
+        assert_eq!(served("Suite/Sources/View.swift"), Some(root.join("Suite")));
+        assert_eq!(served("Bsp/View.swift"), Some(root.join("Bsp")));
+        assert_eq!(served("Plain/Sources/View.swift"), None);
+    }
+
+    #[test]
     fn stylelint_serves_style_sheets_only_below_its_config() {
         let reg = reg();
         let tmp = tempfile::tempdir().unwrap();
@@ -886,7 +924,10 @@ mod tests {
         let cfg = reg.get(&LanguageId::new("php")).unwrap();
         let names: Vec<&str> = cfg.language_servers.iter().map(|s| s.name.as_str()).collect();
         // After the fallback: hover, rename and symbols stay with Intelephense.
-        assert_eq!(names, ["intelephense", "phpactor", "phoxite", "devsense-php-ls", "laravel-lsp"]);
+        assert_eq!(names, ["intelephense", "phpantom", "phpactor", "phoxite", "devsense-php-ls", "laravel-lsp"]);
+        let phpantom = &cfg.language_servers[1];
+        assert!(phpantom.fallback && phpantom.args.is_empty());
+        assert_eq!(phpantom.command, "phpantom_lsp");
         // Phoxite answers the Laravel strings itself.
         let phoxite = cfg.language_servers.iter().find(|s| s.name == "phoxite").unwrap();
         assert!(phoxite.fallback && phoxite.replaces == ["laravel-lsp"]);
@@ -1011,6 +1052,21 @@ mod tests {
     }
 
     #[test]
+    fn jinja_templates_are_html_only_by_inner_extension() {
+        let reg = reg();
+        let detect = |file: &str| reg.detect(Path::new(file), None).as_str().to_owned();
+        assert_eq!(detect("templates/base.jinja"), "jinja");
+        assert_eq!(detect("roles/web/templates/nginx.conf.J2"), "jinja");
+        assert_eq!(detect("templates/values.yaml.j2"), "jinja");
+        assert_eq!(detect("templates/page.html.jinja2"), "jinja-html");
+        assert_eq!(detect("templates/page.HTML.j2"), "jinja-html");
+        assert_eq!(detect("templates/mail.htm.jinja"), "jinja-html");
+        // The HTML server only serves the HTML ones.
+        let servers = |id: &str| reg.get(&LanguageId::new(id)).unwrap().language_servers.len();
+        assert_eq!((servers("jinja"), servers("jinja-html")), (0, 1));
+    }
+
+    #[test]
     fn helm_charts_make_yaml_and_notes_in_templates_folders_helm_templates() {
         let reg = reg();
         let tmp = tempfile::tempdir().unwrap();
@@ -1073,6 +1129,8 @@ mod tests {
         assert_eq!(detect("shop/templates/shop/product_list.html"), "django-html");
         assert_eq!(detect("shop/templates/shop/email/order.txt"), "django-html");
         assert_eq!(detect("pages/promo.html"), "html");
+        // No `[debugger]` of its own: `find_config` would take it for debugpy instead of Python's.
+        assert!(reg.get(&LanguageId::new("django-html")).unwrap().debugger.is_none());
     }
 
     /// #4061: the project root is canonical; a template reached under another
@@ -1239,6 +1297,11 @@ mod tests {
             ("P.cs", "csharp"),
             ("V.swift", "swift"),
             ("AppDelegate.m", "objective-c"),
+            ("App.entitlements", "xml"),
+            ("PrivacyInfo.xcprivacy", "xml"),
+            ("Localizable.xcstrings", "json"),
+            ("Debug.xcconfig", "xcconfig"),
+            ("en.lproj/Localizable.strings", "strings"),
             ("a.rb", "ruby"),
             ("Gemfile", "ruby"),
             ("show.html.erb", "erb"),
@@ -1281,6 +1344,7 @@ mod tests {
             ("Views/MainWindow.axaml", "axaml"),
             ("MainWindow.xaml", "xml"),
             ("README.md", "markdown"),
+            ("Intro.mdx", "mdx"),
             ("Dockerfile", "dockerfile"),
             ("Dockerfile.dev", "dockerfile"),
             ("Makefile", "makefile"),
@@ -1360,6 +1424,22 @@ mod tests {
                 .and_then(toml::Value::as_bool),
             Some(true)
         );
+    }
+
+    #[test]
+    fn indented_sass_has_its_own_server() {
+        let reg = reg();
+        let names = |lang: &str| -> Vec<String> {
+            reg.get(&LanguageId::new(lang)).unwrap().language_servers.iter().map(|s| s.name.clone()).collect()
+        };
+        assert_eq!(names("sass"), ["some-sass-language-server"]);
+        let sass = &reg.get(&LanguageId::new("sass")).unwrap().language_servers[0];
+        assert_eq!(sass.settings.as_ref().and_then(|s| s.get("somesass")), Some(&serde_json::json!({})));
+        for lang in ["scss", "css", "less"] {
+            let names = names(lang);
+            assert_eq!(names[0], "vscode-css-language-server", "{lang}");
+            assert!(!names.iter().any(|n| n == "some-sass-language-server"), "{lang}");
+        }
     }
 
     #[test]

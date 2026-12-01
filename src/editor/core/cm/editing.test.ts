@@ -1,8 +1,15 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { EditorSelection, EditorState, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { history, insertNewlineAndIndent, redo, undo } from "@codemirror/commands";
-import { indentOnInput, indentService, indentUnit, ensureSyntaxTree } from "@codemirror/language";
+import { history, insertNewlineAndIndent, redo, selectCharLeft, undo } from "@codemirror/commands";
+import {
+  codeFolding,
+  foldEffect,
+  indentOnInput,
+  indentService,
+  indentUnit,
+  ensureSyntaxTree,
+} from "@codemirror/language";
 import {
   addCaretsToLineEnds,
   commentLine,
@@ -11,9 +18,12 @@ import {
   deleteLine,
   duplicateEntireLines,
   joinLines,
+  selectLineAtCaret,
   startNewLine,
   startNewLineBefore,
+  swapSelectionBoundaries,
   toggleCase,
+  transpose,
   unselectOccurrence,
 } from "./editing";
 import { batchLanguage, commentTokens, findLanguageDescription, loadSupport } from "./languages";
@@ -254,6 +264,220 @@ describe("cycle case", () => {
   });
 });
 
+describe("transpose", () => {
+  it("swaps the code points around a caret and moves it after the pair", () => {
+    const v = make("ab|cd");
+    expect(transpose(v)).toBe(true);
+    expect(show(v)).toBe("acb|d");
+    expect(v.state.selection.main.head).toBe(3);
+  });
+
+  it("swaps the last two code points at EOL without moving the caret", () => {
+    const v = make("abc|");
+    expect(transpose(v)).toBe(true);
+    expect(show(v)).toBe("acb|");
+    expect(v.state.selection.main.head).toBe(3);
+  });
+
+  it("does nothing at the start of the document", () => {
+    const v = make("|abc");
+    expect(transpose(v)).toBe(false);
+    expect(show(v)).toBe("|abc");
+  });
+
+  it("swaps across the preceding line break when the caret starts a line", () => {
+    const v = make("a\n|b");
+    expect(transpose(v)).toBe(true);
+    expect(show(v)).toBe("ab\n|");
+    expect(v.state.selection.main.head).toBe(3);
+  });
+
+  it("swaps a one-character line's text with its line break at EOL", () => {
+    const v = make("a\nx|");
+    expect(transpose(v)).toBe(true);
+    expect(show(v)).toBe("ax\n|");
+    expect(v.state.selection.main.head).toBe(3);
+  });
+
+  it("does nothing on a one-character first line at EOL", () => {
+    const v = make("x|");
+    expect(transpose(v)).toBe(false);
+    expect(show(v)).toBe("x|");
+  });
+
+  it("swaps the two code points before an empty line at EOL", () => {
+    const v = make("a\n|\nb");
+    expect(transpose(v)).toBe(true);
+    expect(show(v)).toBe("\na|\nb");
+    expect(v.state.selection.main.head).toBe(2);
+  });
+
+  it("treats non-BMP characters as single code points", () => {
+    const middle = make("ab|😀c");
+    expect(transpose(middle)).toBe(true);
+    expect(show(middle)).toBe("a😀b|c");
+    expect(middle.state.selection.main.head).toBe(4);
+
+    const end = make("a😀|");
+    expect(transpose(end)).toBe(true);
+    expect(show(end)).toBe("😀a|");
+    expect(end.state.selection.main.head).toBe(3);
+  });
+
+  it("swaps at every unselected caret and keeps the main caret", () => {
+    const v = make("ab|cd\nef|gh\nij|");
+    v.dispatch({ selection: EditorSelection.create(v.state.selection.ranges, 1) });
+    expect(transpose(v)).toBe(true);
+    expect(show(v)).toBe("acb|d\negf|h\nji|");
+    expect(v.state.selection.ranges).toHaveLength(3);
+    expect(v.state.selection.mainIndex).toBe(1);
+  });
+
+  it("applies adjacent caret swaps in caret order", () => {
+    const v = make("ab|cd|ef");
+    expect(transpose(v)).toBe(true);
+    expect(show(v)).toBe("acb|ed|f");
+    expect(v.state.selection.ranges.map((r) => r.head)).toEqual([3, 5]);
+  });
+
+  it("rotates selected texts from descending selection end and selects each replacement", () => {
+    const v = make("[a] [😀] [bc]");
+    v.dispatch({ selection: EditorSelection.create(v.state.selection.ranges, 2) });
+    expect(transpose(v)).toBe(true);
+    expect(show(v)).toBe("[bc] [a] [😀]");
+    expect(v.state.selection.ranges).toHaveLength(3);
+    expect(v.state.selection.mainIndex).toBe(2);
+    expect(v.state.selection.ranges.map((r) => v.state.sliceDoc(r.from, r.to))).toEqual(["bc", "a", "😀"]);
+  });
+
+  it("normalizes every rotated selection to a forward range", () => {
+    const v = make("ab cd");
+    v.dispatch({ selection: EditorSelection.create([EditorSelection.range(2, 0), EditorSelection.range(5, 3)], 1) });
+    expect(transpose(v)).toBe(true);
+    expect(v.state.doc.toString()).toBe("cd ab");
+    expect(v.state.selection.ranges.map((r) => [r.anchor, r.head])).toEqual([
+      [0, 2],
+      [3, 5],
+    ]);
+    expect(v.state.selection.mainIndex).toBe(1);
+  });
+
+  it("does nothing with only one selection", () => {
+    const v = make("[ab]");
+    expect(transpose(v)).toBe(false);
+    expect(show(v)).toBe("[ab]");
+  });
+
+  it("does nothing with mixed carets and selections", () => {
+    const v = make("[ab] c|d");
+    expect(transpose(v)).toBe(false);
+    expect(show(v)).toBe("[ab] c|d");
+  });
+
+  it.each(["ab|cd", "[ab] [cd]"])("does nothing in a read-only editor: %s", (marked) => {
+    const v = make(marked, EditorState.readOnly.of(true));
+    expect(transpose(v)).toBe(false);
+    expect(show(v)).toBe(marked);
+  });
+
+  it("moves the caret even when the swapped code points are equal", () => {
+    const v = make("aa|aa");
+    expect(transpose(v)).toBe(true);
+    expect(show(v)).toBe("aaa|a");
+    expect(v.state.selection.main.head).toBe(3);
+  });
+
+  it("undoes all caret swaps in one step", () => {
+    const v = make("ab|cd\nef|gh", history());
+    transpose(v);
+    const after = show(v);
+    expect(undo(v)).toBe(true);
+    expect(show(v)).toBe("ab|cd\nef|gh");
+    expect(redo(v)).toBe(true);
+    expect(show(v)).toBe(after);
+  });
+});
+
+describe("select line at caret", () => {
+  it("selects the caret's line with its line break, the head after it", () => {
+    const v = make("a|b\ncd");
+    expect(selectLineAtCaret(v)).toBe(true);
+    expect(show(v)).toBe("[ab\n]cd");
+    expect(v.state.selection.main).toMatchObject({ anchor: 0, head: 3 });
+  });
+
+  it("extends an existing selection through the next line on each call", () => {
+    const v = make("x\na[b\nc]d\ne\nf");
+    selectLineAtCaret(v);
+    expect(show(v)).toBe("x\n[ab\ncd\n]e\nf");
+    expect(v.state.selection.main).toMatchObject({ anchor: 2, head: 8 });
+
+    selectLineAtCaret(v);
+    expect(show(v)).toBe("x\n[ab\ncd\ne\n]f");
+    expect(v.state.selection.main).toMatchObject({ anchor: 2, head: 10 });
+
+    selectLineAtCaret(v);
+    expect(show(v)).toBe("x\n[ab\ncd\ne\nf]");
+    expect(v.state.selection.main).toMatchObject({ anchor: 2, head: 11 });
+  });
+
+  it("selects up to the end of the document on the last line", () => {
+    const v = make("ab\nc|d");
+    selectLineAtCaret(v);
+    expect(show(v)).toBe("ab\n[cd]");
+    expect(v.state.selection.main).toMatchObject({ anchor: 3, head: 5 });
+  });
+
+  it("normalizes a backward selection to a forward range", () => {
+    const v = make("x\nab\ncd\ne");
+    v.dispatch({ selection: { anchor: 6, head: 3 } });
+    selectLineAtCaret(v);
+    expect(show(v)).toBe("x\n[ab\ncd\n]e");
+    expect(v.state.selection.main).toMatchObject({ anchor: 2, head: 8 });
+  });
+
+  it("includes the line where a selection ends at its start", () => {
+    const v = make("[ab\n]cd\nef");
+    selectLineAtCaret(v);
+    expect(show(v)).toBe("[ab\ncd\n]ef");
+    expect(v.state.selection.main).toMatchObject({ anchor: 0, head: 6 });
+  });
+
+  it("includes a folded region with its visible line", () => {
+    const v = make("a|b\nfolded\nlines\ncd", [codeFolding()]);
+    const { doc } = v.state;
+    v.dispatch({ effects: foldEffect.of({ from: doc.line(1).to, to: doc.line(3).to }) });
+    selectLineAtCaret(v);
+    expect(show(v)).toBe("[ab\nfolded\nlines\n]cd");
+    expect(v.state.selection.main).toMatchObject({ anchor: 0, head: 16 });
+  });
+
+  it("selects each caret's line, once per line", () => {
+    const v = make("a|b\ncd\ne|f");
+    selectLineAtCaret(v);
+    expect(show(v)).toBe("[ab\n]cd\n[ef]");
+    expect(v.state.selection.ranges.map((r) => [r.anchor, r.head])).toEqual([
+      [0, 3],
+      [6, 8],
+    ]);
+
+    const one = make("a|b|c\nd");
+    selectLineAtCaret(one);
+    expect(show(one)).toBe("[abc\n]d");
+    expect(one.state.selection.ranges).toHaveLength(1);
+  });
+
+  it("selects in a read-only editor and on an empty line", () => {
+    const v = make("ab\n|\ncd", EditorState.readOnly.of(true));
+    expect(selectLineAtCaret(v)).toBe(true);
+    expect(show(v)).toBe("ab\n[\n]cd");
+    const empty = make("|");
+    expect(selectLineAtCaret(empty)).toBe(true);
+    expect(show(empty)).toBe("|");
+    expect(empty.state.selection.main).toMatchObject({ anchor: 0, head: 0 });
+  });
+});
+
 describe("multiple carets", () => {
   it("adds carets at the ends of the selected lines", () => {
     const v = make("[ab\ncd\nef]\ngh");
@@ -279,6 +503,48 @@ describe("multiple carets", () => {
     expect(unselectOccurrence(v)).toBe(true);
     expect(show(v)).toBe("a| a a");
     expect(unselectOccurrence(v)).toBe(false);
+  });
+
+  it("swaps the caret to the other end of each selection", () => {
+    const v = make("[ab] c|d [ef]");
+    const before = v.state.selection;
+    expect(swapSelectionBoundaries(v)).toBe(true);
+    const after = v.state.selection;
+    expect(after.ranges.map((r) => [r.anchor, r.head])).toEqual([
+      [2, 0],
+      [4, 4],
+      [8, 6],
+    ]);
+    expect(after.mainIndex).toBe(before.mainIndex);
+    expect(show(v)).toBe("[ab] c|d [ef]");
+    swapSelectionBoundaries(v);
+    expect(v.state.selection.eq(before)).toBe(true);
+  });
+
+  it("lets the selection grow from its start after the swap", () => {
+    const v = make("a [bc]d");
+    swapSelectionBoundaries(v);
+    selectCharLeft(v);
+    expect(show(v)).toBe("a[ bc]d");
+  });
+
+  it("swaps a selection that spans lines", () => {
+    const v = make("a[b\nc]d");
+    swapSelectionBoundaries(v);
+    expect(v.state.selection.main.head).toBe(1);
+    expect(v.state.selection.main.anchor).toBe(4);
+  });
+
+  it("does nothing without a selection", () => {
+    const v = make("a|b c|d");
+    expect(swapSelectionBoundaries(v)).toBe(false);
+    expect(show(v)).toBe("a|b c|d");
+  });
+
+  it("swaps in a read-only editor", () => {
+    const v = make("[ab]c", EditorState.readOnly.of(true));
+    expect(swapSelectionBoundaries(v)).toBe(true);
+    expect(v.state.selection.main.head).toBe(0);
   });
 
   it("⌥⇧click toggles a caret", () => {

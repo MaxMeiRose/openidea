@@ -18,6 +18,8 @@ import { editorContext } from "./editorContext";
 import { iconThemeKey, selectedIconTheme, selectIconTheme } from "./iconThemes";
 
 export const SETTINGS_PAGE_ID = "plugins";
+/** `plugins#permissions:<id>`: the Plugins page selects that plugin with its permissions in view. */
+export const PERMISSIONS_FOCUS = "permissions:";
 
 interface PluginsState {
   plugins: PluginInfo[];
@@ -211,6 +213,20 @@ export function revokePluginNetHost(id: string, host: string): Promise<boolean> 
   return withBusy(id, tx`Could not revoke ${host} for ${name}`, () => pluginsBackend().revokeNetHost(id, host));
 }
 
+export function approvePluginNetSetting(id: string, setting: string, http: boolean, host: string): Promise<boolean> {
+  const name = nameOf(id);
+  return withBusy(id, tx`Could not approve the host of the ${setting} setting for ${name}`, () =>
+    pluginsBackend().approveNetSetting(id, setting, http, host),
+  );
+}
+
+export function forgetPluginNetSetting(id: string, setting: string, http: boolean): Promise<boolean> {
+  const name = nameOf(id);
+  return withBusy(id, tx`Could not revoke the host of the ${setting} setting for ${name}`, () =>
+    pluginsBackend().forgetNetSetting(id, setting, http),
+  );
+}
+
 export async function refreshCatalog(): Promise<void> {
   try {
     usePlugins.setState({ catalog: await pluginsBackend().catalog(), catalogError: null });
@@ -261,6 +277,11 @@ export async function installFromMarket(id: string, options: InstallOptions = {}
   const installed = await installFromDisk(dir, false, options);
   void refreshMarket(false);
   return installed;
+}
+
+/** `plugins.installFromMarket`: the id or ids in `ids`, one install page after another. */
+export async function installAllFromMarket(ids: unknown, install = installFromMarket): Promise<void> {
+  for (const id of Array.isArray(ids) ? ids : [ids]) if (typeof id === "string") await install(id);
 }
 
 /**

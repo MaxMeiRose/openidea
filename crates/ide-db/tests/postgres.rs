@@ -2,7 +2,7 @@
 //! `OPENIDEA_TEST_POSTGRES=host:port:user:password` names a throwaway server.
 
 use ide_core::{CancellationToken, IdeResult};
-use ide_db::{DataSource, DbDriver, DbManager};
+use ide_db::{DataSource, DbDriver, DbManager, DbPersistence};
 
 fn server() -> Option<(String, u16, String, String)> {
     endpoint("OPENIDEA_TEST_POSTGRES")
@@ -338,6 +338,8 @@ async fn table_details_routines_and_completion_on_older_catalogs() -> IdeResult<
         "CREATE TABLE oi_meta.lines (n INT PRIMARY KEY, o_region INT, o_id INT, \
          FOREIGN KEY (o_region, o_id) REFERENCES oi_meta.orders (region, id))",
         "CREATE INDEX lines_order ON oi_meta.lines (o_id, o_region)",
+        "COMMENT ON TABLE oi_meta.orders IS 'Customer''s orders'",
+        "COMMENT ON COLUMN oi_meta.orders.note IS 'Free text'",
         "CREATE FUNCTION oi_meta.twice(v INT) RETURNS INT AS 'SELECT v * 2' LANGUAGE sql",
     ] {
         db.execute("p", stmt, 10, &c).await?;
@@ -350,6 +352,13 @@ async fn table_details_routines_and_completion_on_older_catalogs() -> IdeResult<
     assert_eq!(details.foreign_keys[0].columns, ["o_region", "o_id"]);
     assert_eq!(details.foreign_keys[0].ref_columns, ["region", "id"]);
     let orders = db.table_details("p", "oi_meta", "orders").await?;
+    assert_eq!(orders.comment.as_deref(), Some("Customer's orders"));
+    let listed = db.tables("p", "oi_meta").await?;
+    let listed_orders = listed.iter().find(|table| table.name == "orders").expect("orders in the table list");
+    assert_eq!(listed_orders.comment.as_deref(), Some("Customer's orders"));
+    let comments: Vec<_> = orders.columns.iter().map(|c| c.comment.as_deref()).collect();
+    assert_eq!(comments, [None, None, Some("Free text")]);
+    assert_eq!(details.comment, None);
     let key = orders.indexes.iter().find(|i| i.unique).expect("primary key index");
     assert_eq!(key.columns, ["region", "id"]);
 
@@ -384,6 +393,8 @@ async fn opening_a_table_reads_multi_column_keys_in_order() -> IdeResult<()> {
     let details = db.table_details("p", "oi_keys", "refs").await?;
     let indexes: Vec<_> = details.indexes.iter().map(|i| (i.name.as_str(), i.unique, i.columns.join(","))).collect();
     assert_eq!(indexes, [("refs_pkey", true, "id".into()), ("refs_yx", true, "y,x".into())]);
+    let keys: Vec<_> = details.indexes.iter().map(|i| i.key).collect();
+    assert_eq!(keys, [Some(ide_db::DbKeyKind::Primary), None]);
     let key = |k: &ide_db::ForeignKey| (k.columns.join(","), k.ref_table.clone(), k.ref_columns.join(","));
     assert_eq!(
         details.foreign_keys.iter().map(key).collect::<Vec<_>>(),
@@ -414,7 +425,29 @@ async fn opening_a_table_reads_multi_column_keys_in_order() -> IdeResult<()> {
     db.execute("p", "CREATE SEQUENCE oi_keys.seq", 10, &c).await?;
     let objects = db.schema_objects("p", "oi_keys").await?;
     assert_eq!(objects.sequences.len(), 1);
-    assert!(db.ddl("p", "oi_keys", "refs").await?.contains("FOREIGN KEY"));
+    let plain = db.ddl("p", "oi_keys", "refs").await?;
+    assert!(plain.contains("FOREIGN KEY"), "{plain}");
+    assert!(plain.contains("\n    owner to "), "{plain}");
+    assert!(!plain.contains("comment on") && !plain.contains("grant ") && !plain.contains("TRIGGER"), "{plain}");
+    // Comments, privileges and triggers come back too, so the script rebuilds the table.
+    for statement in [
+        "COMMENT ON TABLE oi_keys.refs IS 'Refs'",
+        "COMMENT ON COLUMN oi_keys.refs.x IS 'it''s x'",
+        "GRANT SELECT, INSERT ON oi_keys.refs TO PUBLIC",
+        "CREATE FUNCTION oi_keys.touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+        "CREATE TRIGGER refs_touch BEFORE UPDATE ON oi_keys.refs FOR EACH ROW EXECUTE FUNCTION oi_keys.touch()",
+    ] {
+        db.execute("p", statement, 10, &c).await?;
+    }
+    let full = db.ddl("p", "oi_keys", "refs").await?;
+    for part in [
+        "comment on table \"oi_keys\".\"refs\" is 'Refs';",
+        "comment on column \"oi_keys\".\"refs\".\"x\" is 'it''s x';",
+        "grant insert, select on \"oi_keys\".\"refs\" to public;",
+        "CREATE TRIGGER refs_touch BEFORE UPDATE ON oi_keys.refs FOR EACH ROW EXECUTE FUNCTION oi_keys.touch();",
+    ] {
+        assert!(full.contains(part), "{part}\n{full}");
+    }
     db.execute("p", "DROP SCHEMA oi_keys CASCADE", 10, &c).await?;
     Ok(())
 }
@@ -734,4 +767,154 @@ async fn external_startup_does_not_block_another_source_and_disconnect_cancels_i
     edit?;
     assert!(matches!(result, Err(error) if error.kind == ide_core::error::ErrorKind::Cancelled));
     Ok(())
+}
+
+#[tokio::test]
+async fn table_grants_expand_the_acl_per_grantee() -> IdeResult<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(db) = manager(&tmp).await else { return Ok(()) };
+    let c = CancellationToken::new();
+    for stmt in [
+        "DROP SCHEMA IF EXISTS oi_grants CASCADE",
+        "DROP ROLE IF EXISTS oi_grant_reader",
+        "DROP ROLE IF EXISTS oi_grant_writer",
+        "CREATE ROLE oi_grant_reader",
+        "CREATE ROLE oi_grant_writer",
+        "CREATE SCHEMA oi_grants",
+        "CREATE TABLE oi_grants.shared (id INT)",
+        "CREATE TABLE oi_grants.private (id INT)",
+        "GRANT SELECT ON oi_grants.shared TO oi_grant_reader, PUBLIC",
+        "GRANT INSERT, UPDATE ON oi_grants.shared TO oi_grant_writer WITH GRANT OPTION",
+    ] {
+        db.execute("p", stmt, 10, &c).await?;
+    }
+    let owner = db.execute("p", "SELECT current_user", 1, &c).await?.rows[0][0].clone().unwrap();
+    let grants = db.table_grants("p", "oi_grants", "shared").await?;
+    let of = |grantee: &str| {
+        let mut v: Vec<_> = grants
+            .iter()
+            .filter(|g| g.grantee == grantee)
+            .map(|g| (g.privilege.as_str(), g.grantable, g.grantor.as_deref() == Some(owner.as_str())))
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(of("oi_grant_reader"), [("SELECT", false, true)], "{grants:?}");
+    assert_eq!(of("PUBLIC"), [("SELECT", false, true)], "{grants:?}");
+    assert_eq!(of("oi_grant_writer"), [("INSERT", true, true), ("UPDATE", true, true)], "{grants:?}");
+    assert!(of(&owner).contains(&("TRUNCATE", false, true)), "{grants:?}");
+    // No ACL yet: the owner's implicit privileges.
+    let private = db.table_grants("p", "oi_grants", "private").await?;
+    assert!(private.iter().all(|g| g.grantee == owner), "{private:?}");
+    assert!(private.iter().any(|g| g.privilege == "SELECT"), "{private:?}");
+    for stmt in ["DROP SCHEMA oi_grants CASCADE", "DROP ROLE oi_grant_reader", "DROP ROLE oi_grant_writer"] {
+        db.execute("p", stmt, 10, &c).await?;
+    }
+    Ok(())
+}
+
+/// Modify Table's properties: owner, tablespace, access method, storage options (the TOAST
+/// table's too), partition key and persistence, read again after the statements it runs.
+#[tokio::test]
+async fn table_details_read_the_storage_properties() -> IdeResult<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(db) = manager(&tmp).await else { return Ok(()) };
+    let c = CancellationToken::new();
+    for stmt in [
+        "DROP SCHEMA IF EXISTS oi_props CASCADE",
+        "DROP ROLE IF EXISTS oi_props_owner",
+        "CREATE ROLE oi_props_owner",
+        "CREATE SCHEMA oi_props",
+        "CREATE UNLOGGED TABLE oi_props.bulk (id INT, v TEXT) WITH (fillfactor = 70, toast.autovacuum_enabled = false)",
+        "CREATE TABLE oi_props.events (id INT, at DATE) PARTITION BY RANGE (at)",
+        "CREATE VIEW oi_props.recent AS SELECT 1 AS n",
+    ] {
+        db.execute("p", stmt, 10, &c).await?;
+    }
+    let owner = db.execute("p", "SELECT current_user", 1, &c).await?.rows[0][0].clone().unwrap();
+    let default_tablespace = db
+        .execute(
+            "p",
+            "SELECT t.spcname FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace \
+             WHERE d.datname = current_database()",
+            1,
+            &c,
+        )
+        .await?
+        .rows[0][0]
+        .clone();
+    let options = |pairs: &[(&str, &str)]| Some(pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect());
+
+    let bulk = db.table_details("p", "oi_props", "bulk").await?;
+    assert_eq!(bulk.owner.as_deref(), Some(owner.as_str()));
+    assert_eq!(bulk.tablespace, default_tablespace);
+    assert_eq!(bulk.access_method.as_deref(), Some("heap"));
+    assert_eq!(bulk.storage_options, options(&[("fillfactor", "70"), ("toast.autovacuum_enabled", "false")]));
+    assert_eq!(bulk.partitioning, None);
+    assert_eq!(bulk.persistence, Some(DbPersistence::Unlogged));
+
+    let events = db.table_details("p", "oi_props", "events").await?;
+    assert_eq!(events.partitioning.as_deref(), Some("RANGE (at)"));
+    assert_eq!(events.storage_options, options(&[]));
+    assert_eq!(events.persistence, Some(DbPersistence::Permanent));
+    // A view has none of a table's storage.
+    let recent = db.table_details("p", "oi_props", "recent").await?;
+    assert_eq!((recent.owner, recent.storage_options, recent.persistence), (None, None, None));
+
+    // The statements Modify Table generates (objects.ts `tablePropertiesSql`).
+    for stmt in [
+        "alter table oi_props.bulk set logged;",
+        "alter table oi_props.bulk reset (toast.autovacuum_enabled);",
+        "alter table oi_props.bulk set (fillfactor = 50, autovacuum_enabled = false);",
+        "alter table oi_props.bulk set tablespace pg_default;",
+        "alter table oi_props.bulk owner to oi_props_owner;",
+    ] {
+        db.execute("p", stmt, 10, &c).await?;
+    }
+    let bulk = db.table_details("p", "oi_props", "bulk").await?;
+    assert_eq!(bulk.owner.as_deref(), Some("oi_props_owner"));
+    assert_eq!(bulk.tablespace.as_deref(), Some("pg_default"));
+    assert_eq!(bulk.storage_options, options(&[("fillfactor", "50"), ("autovacuum_enabled", "false")]));
+    assert_eq!(bulk.persistence, Some(DbPersistence::Permanent));
+    for stmt in ["DROP SCHEMA oi_props CASCADE", "DROP ROLE oi_props_owner"] {
+        db.execute("p", stmt, 10, &c).await?;
+    }
+    Ok(())
+}
+
+/// Completion reads the default schema in full: 52,000 columns there passed the cap shared with
+/// the other schemas, and the tables sorting last lost theirs (#6118).
+#[tokio::test]
+async fn completion_reads_every_column_of_a_wide_default_schema() -> IdeResult<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(db) = manager(&tmp).await else { return Ok(()) };
+    let c = CancellationToken::new();
+    let schema = format!("oi_wide_{}", uuid::Uuid::new_v4().simple());
+    let mut sources = db.sources()?;
+    let mut source = sources[0].clone();
+    source.id = "wide".into();
+    source.options.startup_script = format!("SET search_path = {schema}");
+    sources.push(source);
+    let password = server().map(|(.., password)| password);
+    db.save_sources(sources).await?;
+    db.set_password("wide", password, false).await?;
+    db.execute("p", &format!("CREATE SCHEMA {schema}"), 1, &c).await?;
+    let fill = format!(
+        "DO $$ DECLARE cols text; BEGIN \
+         SELECT string_agg('c' || g || ' int', ', ') INTO cols FROM generate_series(1, 200) g; \
+         FOR i IN 1..260 LOOP EXECUTE format('CREATE TABLE {schema}.t%s (%s)', lpad(i::text, 3, '0'), cols); \
+         END LOOP; END $$"
+    );
+    let result = async {
+        db.execute("p", &fill, 1, &c).await?;
+        let completion = db.completion("wide").await?;
+        assert_eq!(completion.default_schema, schema);
+        let wide: Vec<_> = completion.tables.iter().filter(|t| t.schema == schema).collect();
+        assert_eq!(wide.len(), 260);
+        assert!(wide.iter().all(|t| t.columns.len() == 200), "a table lost columns");
+        Ok(())
+    }
+    .await;
+    db.execute("p", &format!("DROP SCHEMA {schema} CASCADE"), 1, &c).await?;
+    result
 }

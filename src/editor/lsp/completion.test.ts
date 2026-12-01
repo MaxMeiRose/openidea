@@ -22,6 +22,8 @@ import {
   explicitCompletion,
   makeCompletion,
   matchRanges,
+  completionValidFor,
+  pruneItems,
   positionCompletionInfo,
   sortAlphabetically,
 } from "./completion";
@@ -281,6 +283,63 @@ describe("applying completions", () => {
     expect(view.state.selection.main.head).toBe(14);
   });
 
+  it.each([
+    { doc: "    @Over|\n", prefix: "Over", label: "Override", expected: "    @Override|\n" },
+    { doc: '@Supp|("unused")', prefix: "Supp", label: "SuppressWarnings", expected: '@SuppressWarnings|("unused")' },
+    { doc: "@java.lang.Over|", prefix: "Over", label: "Override", expected: "@java.lang.Override|" },
+    {
+      doc: "@Over| public void run() {}",
+      prefix: "Over",
+      label: "Override",
+      expected: "@Override| public void run() {}",
+    },
+    {
+      doc: "@Over|public void run() {}",
+      prefix: "Over",
+      label: "Override",
+      expected: "@Override |public void run() {}",
+    },
+    { doc: "implements Run|\n", prefix: "Run", label: "Runnable", expected: "implements Runnable |\n" },
+  ])("applies a Java interface completion in $doc", ({ doc, prefix, label, expected }) => {
+    const { view, req, pos } = setup(doc);
+    const suggestion = item({ label, kind: "interface", insertText: `${label} `, isSnippet: true });
+    apply(view, makeCompletion(suggestion, { ...req, language: "java" }), pos - prefix.length);
+    expect(view.state.doc.toString()).toBe(expected.replace("|", ""));
+    expect(view.state.selection.main.head).toBe(expected.indexOf("|"));
+  });
+
+  it("replaces a Java annotation name before its existing arguments with Tab", () => {
+    const { view, req, pos } = setup('@Sup|pressWarnings("unused")');
+    const suggestion = item({
+      label: "SuppressWarnings",
+      kind: "interface",
+      insertText: "SuppressWarnings ",
+      isSnippet: true,
+      replaceRange: { start: { line: 0, col: 1 }, end: { line: 0, col: pos } },
+      replaceRangeTab: { start: { line: 0, col: 1 }, end: { line: 0, col: 17 } },
+    });
+    applyLspCompletion(view, makeCompletion(suggestion, { ...req, language: "java" }), 1, pos, "replace");
+    expect(view.state.doc.toString()).toBe('@SuppressWarnings("unused")');
+    expect(view.state.selection.main.head).toBe(17);
+  });
+
+  it("keeps spacing in a Java annotation attribute completion", () => {
+    const { view, req } = setup("@Tag(va|)");
+    const suggestion = item({ label: "value", kind: "field", insertText: "value = ", isSnippet: true });
+    apply(view, makeCompletion(suggestion, { ...req, language: "java" }), 5);
+    expect(view.state.doc.toString()).toBe("@Tag(value = )");
+    expect(view.state.selection.main.head).toBe(13);
+  });
+
+  it("accounts for what follows each Java annotation when completing at several carets", () => {
+    const { view, req } = setup("@Ov|\n@Ovpublic void run() {}", "", [EditorState.allowMultipleSelections.of(true)]);
+    view.dispatch({ selection: EditorSelection.create([EditorSelection.cursor(3), EditorSelection.cursor(7)]) });
+    const suggestion = item({ label: "Override", kind: "interface", insertText: "Override ", isSnippet: true });
+    applyLspCompletion(view, makeCompletion(suggestion, { ...req, language: "java" }), 1, 3, "insert");
+    expect(view.state.doc.toString()).toBe("@Override\n@Override public void run() {}");
+    expect(view.state.selection.ranges.map((r) => r.head)).toEqual([9, 20]);
+  });
+
   it("lets Tab step out of the parentheses a completion inserted", () => {
     const { view, req } = setup("service.cr|", "", [tabOut]);
     applyLspCompletion(view, makeCompletion(item(), req), 8, 10, "insert");
@@ -462,6 +521,90 @@ describe("applying completions", () => {
     );
     expect([a!.label, b!.label]).toEqual(["times", "times"]);
     expect(a!.apply).not.toBe(b!.apply);
+  });
+
+  it("keeps same-name imports from different modules apart", () => {
+    const { req } = setup("@RequestBod|");
+    const packages = ["org.springframework.web.bind.annotation", "io.swagger.v3.oas.annotations.parameters"];
+    const [a, b] = packages.map((labelDescription) =>
+      makeCompletion(
+        item({ label: "RequestBody", kind: "interface", insertText: "RequestBody", labelDescription }),
+        req,
+      ),
+    );
+    expect([a!.label, b!.label]).toEqual(["RequestBody", "RequestBody"]);
+    expect(a!.detail).toBeUndefined();
+    expect(b!.detail).toBeUndefined();
+    expect(typeColumnText(a!.lsp)).toBe(packages[0]);
+    expect(typeColumnText(b!.lsp)).toBe(packages[1]);
+    expect(a!.apply).not.toBe(b!.apply);
+  });
+
+  it("completes a keyword rather than a declaration snippet with the same name", async () => {
+    const { view } = setup("public interf| Demo {}");
+    setInvokeRoute((cmd) => {
+      if (cmd === "cancel_request") return Promise.resolve(null);
+      if (cmd === "lsp_completion") {
+        return Promise.resolve({
+          isIncomplete: false,
+          items: [
+            item({ label: "interface", kind: "keyword", insertText: "interface" }),
+            item({
+              label: "interface",
+              kind: "snippet",
+              insertText: "public interface ${1:Demo} {\n\t$0\n}",
+              isSnippet: true,
+            }),
+          ],
+        });
+      }
+      return Promise.resolve(null);
+    });
+    try {
+      view.dispatch({
+        effects: StateEffect.appendConfig.of([
+          lspDoc.of({ doc: 7151, path: "/p/Demo.java", language: "java", uiMode: "Java", readOnly: false }),
+          completionExtension(),
+        ]),
+      });
+      startCompletion(view);
+      await vi.waitFor(() => expect(currentCompletions(view.state)).toHaveLength(1));
+      expect((currentCompletions(view.state)[0] as unknown as { lsp: CompletionItem }).lsp.kind).toBe("keyword");
+    } finally {
+      setInvokeRoute(null);
+    }
+  });
+
+  it("lists same-name Java imports from different packages", async () => {
+    const { view } = setup("@RequestBod|");
+    const packages = ["org.springframework.web.bind.annotation", "io.swagger.v3.oas.annotations.parameters"];
+    setInvokeRoute((cmd) => {
+      if (cmd === "cancel_request") return Promise.resolve(null);
+      if (cmd === "lsp_completion") {
+        return Promise.resolve({
+          isIncomplete: false,
+          items: packages.map((labelDescription) =>
+            item({ label: "RequestBody", kind: "interface", insertText: "RequestBody", labelDescription }),
+          ),
+        });
+      }
+      return Promise.resolve(null);
+    });
+    try {
+      view.dispatch({
+        effects: StateEffect.appendConfig.of([
+          lspDoc.of({ doc: 7144, path: "/p/Demo.java", language: "java", uiMode: "Java", readOnly: false }),
+          completionExtension(),
+        ]),
+      });
+      startCompletion(view);
+      await vi.waitFor(() => expect(currentCompletions(view.state)).toHaveLength(2));
+      expect(
+        currentCompletions(view.state).map((c) => typeColumnText((c as unknown as { lsp: CompletionItem }).lsp)),
+      ).toEqual(packages);
+    } finally {
+      setInvokeRoute(null);
+    }
   });
 
   it("replaces the rest of the identifier with ⇥", () => {
@@ -1121,5 +1264,163 @@ describe("`(` completion trigger", () => {
 
   it("does not ask the server when ( is typed in other languages", async () => {
     expect(await parensTypedInto("kotlin", "Kotlin", 904)).toBe(0);
+  });
+});
+
+describe("hyphenated completion tokens", () => {
+  let view: EditorView | null = null;
+  let calls = 0;
+
+  afterEach(() => {
+    view?.destroy();
+    view = null;
+    setInvokeRoute(null);
+    calls = 0;
+  });
+
+  /** A server item whose replace range covers `[0, end)` of the line. */
+  const ranged = (label: string, end: number, start = 0) =>
+    item({
+      label,
+      insertText: label,
+      replaceRange: { start: { line: 0, col: start }, end: { line: 0, col: end } },
+    });
+
+  function mount(doc: string, caret: number, reply: CompletionItem[], language = "typescriptreact") {
+    setInvokeRoute((cmd) => {
+      if (cmd === "cancel_request") return Promise.resolve(null);
+      if (cmd === "lsp_completion") {
+        calls++;
+        return Promise.resolve({ isIncomplete: false, items: reply });
+      }
+      return Promise.resolve(null);
+    });
+    view = new EditorView({
+      state: EditorState.create({
+        doc,
+        selection: { anchor: caret },
+        extensions: [
+          lspDoc.of({ doc: 950, path: "/p/a.tsx", language, uiMode: "TypeScript React", readOnly: false }),
+          completionExtension(),
+        ],
+      }),
+      parent: document.body,
+    });
+    return view;
+  }
+
+  const labels = () => currentCompletions(view!.state).map((c) => c.label);
+
+  it("offers items-center when the caret sits after items-c", async () => {
+    mount("items-c", 7, [ranged("items-baseline", 7), ranged("items-center", 7)]);
+    startCompletion(view!);
+    await vi.waitFor(() => expect(labels()).toContain("items-center"));
+  });
+
+  it("keeps the list across the hyphen instead of asking again", async () => {
+    mount("items", 5, [ranged("items-baseline", 5), ranged("items-center", 5)]);
+    startCompletion(view!);
+    await vi.waitFor(() => expect(labels()).toHaveLength(2));
+    const at = view!.state.selection.main.head;
+    view!.dispatch({ changes: { from: at, insert: "-" }, selection: { anchor: at + 1 }, userEvent: "input.type" });
+
+    view!.dispatch({ changes: { from: at + 1, insert: "c" }, selection: { anchor: at + 2 }, userEvent: "input.type" });
+
+    await vi.waitFor(() => expect(labels()).toEqual(["items-center"]));
+    expect(completionStatus(view!.state)).toBe("active");
+    expect(calls).toBe(1);
+  });
+
+  it("ignores a stray item whose range starts later than the rest", async () => {
+    mount("items-c", 7, [
+      ranged("items-baseline", 7),
+      ranged("items-center", 7),
+      ranged("items-start", 7),
+      ranged("items-end", 7),
+      ranged("items-stretch", 7),
+      ranged("center", 7, 6),
+    ]);
+    startCompletion(view!);
+    await vi.waitFor(() => expect(labels()).toContain("items-center"));
+  });
+
+  it("does not widen a range that is not a single token", async () => {
+    mount("this.foo", 8, [ranged("foobar", 8)], "javascript");
+    startCompletion(view!);
+    await vi.waitFor(() => expect(labels()).toContain("foobar"));
+  });
+
+  it("still re-queries when a hyphen does not continue any option", async () => {
+    mount("a", 1, [ranged("alpha", 1)], "javascript");
+    startCompletion(view!);
+    await vi.waitFor(() => expect(labels()).toEqual(["alpha"]));
+    const at = view!.state.selection.main.head;
+    view!.dispatch({ changes: { from: at, insert: "-b" }, selection: { anchor: at + 2 }, userEvent: "input.type" });
+    await vi.waitFor(() => expect(completionStatus(view!.state)).not.toBe("active"));
+  });
+
+  it("prunes a huge list to the options the typed token can still reach", () => {
+    const many = Array.from({ length: 3000 }, (_, i) => item({ label: `items-${i}`, insertText: `items-${i}` }));
+    many.push(item({ label: "items-center", insertText: "items-center" }));
+    const pruned = pruneItems(many, "items-c");
+    expect(pruned.items.map((i) => i.label)).toEqual(["items-center"]);
+    expect(pruned.prunedBy).toBe("items-c");
+  });
+
+  it("leaves small, empty, or unmatched lists alone", () => {
+    expect(pruneItems([item({ label: "a" })], "a").prunedBy).toBeNull();
+    const many = Array.from({ length: 3000 }, (_, i) => item({ label: `items-${i}` }));
+    expect(pruneItems(many, "").prunedBy).toBeNull();
+    expect(pruneItems(many, "zzz").prunedBy).toBeNull();
+  });
+
+  it("asks again when backspacing below the pruned token", () => {
+    const validFor = completionValidFor([item({ label: "items-center" })], "items-c");
+    expect(validFor("items-c")).toBe(true);
+    expect(validFor("items-cent")).toBe(true);
+    expect(validFor("items-")).toBe(false);
+    expect(validFor("foo-bar")).toBe(false);
+    expect(completionValidFor([item({ label: "alpha" })], null)("alpha")).toBe(true);
+  });
+
+  it("asks the server again after backspacing below the pruned token", async () => {
+    const reply = [
+      ...Array.from({ length: 1100 }, (_, i) =>
+        item({
+          label: `ite-${i}`,
+          insertText: `ite-${i}`,
+          replaceRange: { start: { line: 0, col: 0 }, end: { line: 0, col: 3 } },
+        }),
+      ),
+      ...Array.from({ length: 1100 }, (_, i) =>
+        item({
+          label: `zzz-${i}`,
+          insertText: `zzz-${i}`,
+          replaceRange: { start: { line: 0, col: 0 }, end: { line: 0, col: 3 } },
+        }),
+      ),
+    ];
+    mount("ite", 3, reply);
+    startCompletion(view!);
+    await vi.waitFor(() => expect(calls).toBe(1));
+    view!.dispatch({ changes: { from: 2, to: 3 }, selection: { anchor: 2 }, userEvent: "delete.backward" });
+    await vi.waitFor(() => expect(calls).toBe(2));
+  });
+
+  it("completes CSS properties across the hyphen too", async () => {
+    mount(
+      "background-c",
+      12,
+      [
+        item({
+          label: "background-color",
+          insertText: "background-color",
+          replaceRange: { start: { line: 0, col: 0 }, end: { line: 0, col: 12 } },
+        }),
+      ],
+      "css",
+    );
+    startCompletion(view!);
+    await vi.waitFor(() => expect(labels()).toContain("background-color"));
   });
 });

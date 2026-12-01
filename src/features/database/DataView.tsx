@@ -8,15 +8,16 @@ import { writeClipboardText } from "@/platform/clipboard";
 import { useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import clsx from "clsx";
 import { Button, Checkbox, Icon, IconButton, Input, Popup, SearchField, Select, Tabs, T, type MenuItem } from "@/ui";
-import { EXPORT_FORMATS, exportData, type ExportData, type ExportFormat } from "./export";
+import { EXPORT_FORMATS, SQL_FORMATS, exportData, selectionWhere, type ExportData, type ExportFormat } from "./export";
 import { Grid, type CopyFormat, type GridColumn, type GridProps, type GridRange } from "./Grid";
 import type { Cell } from "./model";
 import {
+  AGGREGATE_ROWS,
+  aggregateText,
   aggregates,
   cellMatcher,
   distinctValues,
   findCells,
-  formatNumber,
   rowMatches,
   toggleFilterValue,
   visibleRows,
@@ -70,6 +71,90 @@ export function ExtractorSelect({ value, onChange }: { value: ExportFormat; onCh
 export const copyFormatOf = (extractor: ExportFormat): CopyFormat =>
   extractor === "csv" ? "csv" : extractor === "onerow" ? "onerow" : "tsv";
 
+/** The toolbar's extractor; `table` is the whole table to export (`null`: nothing, already reported). */
+export interface ExtractorMenu {
+  value: ExportFormat;
+  onChange: (f: ExportFormat) => void;
+  table: () => ExportData | null | Promise<ExportData | null>;
+}
+
+async function copyRowsAs(extractor: ExtractorMenu, rows: readonly number[], format: ExportFormat) {
+  const data = await Promise.resolve(extractor.table());
+  if (!data) return;
+  const picked = rows.flatMap((row) => (data.rows[row] ? [data.rows[row]] : []));
+  if (picked.length) await writeClipboardText(exportData(format, { ...data, rows: picked }));
+}
+
+async function copySelectionAs(
+  extractor: ExtractorMenu,
+  rows: readonly number[],
+  cols: readonly number[],
+  format: ExportFormat,
+) {
+  const data = await Promise.resolve(extractor.table());
+  if (!data) return;
+  if (format === "where") {
+    const text = selectionWhere(data, rows, cols);
+    if (text) await writeClipboardText(text);
+    return;
+  }
+  const picked = rows.flatMap((row) => (data.rows[row] ? [data.rows[row]] : []));
+  if (picked.length) await writeClipboardText(exportData(format, { ...data, rows: picked }));
+}
+
+const PANEL_ENTRIES: ReadonlyArray<{ panel: DataPanel; label: string }> = [
+  { panel: "record", label: "Show Record View" },
+  { panel: "value", label: "Open in Value Editor" },
+  { panel: "aggregates", label: "Show Aggregate View" },
+];
+
+/**
+ * The view's entries of the grid's context menu (DataGrip's): the side panels, checked while
+ * shown, then the toolbar's extractor and Export Table to Clipboard when the view has them.
+ */
+export function viewMenu(
+  panel: DataPanel | null,
+  onPanelChange: (panel: DataPanel | null) => void,
+  extractor?: ExtractorMenu,
+): MenuItem[] {
+  const items: MenuItem[] = PANEL_ENTRIES.map(({ panel: p, label }) => ({
+    label,
+    checked: panel === p,
+    run: () => onPanelChange(panel === p ? null : p),
+  }));
+  if (!extractor) return items;
+  return [
+    ...items,
+    { kind: "separator" },
+    {
+      label: "Data Extractor",
+      submenu: EXPORT_FORMATS.map((f) => ({
+        label: f.label,
+        checked: f.id === extractor.value,
+        run: () => extractor.onChange(f.id),
+      })),
+    },
+    {
+      label: "Export Table to Clipboard",
+      icon: "copy",
+      run: () =>
+        void Promise.resolve(extractor.table()).then(
+          (data) => data && writeClipboardText(exportData(extractor.value, data)),
+        ),
+    },
+  ];
+}
+
+/** Copy as › SQL INSERT / UPDATE / DELETE of the whole selected rows, in the selected order. */
+function sqlCopies(rows: readonly number[], extractor: ExtractorMenu): MenuItem[] {
+  const copy = (format: ExportFormat) => () => void copyRowsAs(extractor, rows, format);
+  return [
+    { label: "SQL INSERT", run: copy("sql") },
+    { label: "SQL UPDATE", run: copy("sqlUpdates") },
+    { label: "SQL DELETE", run: copy("sqlDeletes") },
+  ];
+}
+
 /** The Record / Value / Aggregates panel's toggle (IDEA's "Show Value Editor"). */
 export function PanelToggle({ panel, onChange }: { panel: DataPanel | null; onChange: (p: DataPanel | null) => void }) {
   return (
@@ -117,6 +202,8 @@ export interface DataViewProps extends Pick<
   onPanelChange: (panel: DataPanel | null) => void;
   /** Plain ⌘C's copy format (the toolbar's extractor; TSV by default). */
   copyFormat?: CopyFormat;
+  /** The toolbar's extractor, also offered in the grid's context menu with the whole table to copy. */
+  extractor?: ExtractorMenu;
   /** The search bar is shown (the toolbar's search button, ⌘F in the grid). */
   searchOpen?: boolean;
   onSearchOpenChange?: (open: boolean) => void;
@@ -175,6 +262,11 @@ export function DataView(props: DataViewProps) {
   }, [shaped, test, search.filterRows, rowCount, columns.length, value]);
   const at = (r: number) => (order ? order[r]! : r);
   const shown = order ? order.length : rowCount;
+  const extractor = props.extractor;
+  const copySelectedCells =
+    extractor && SQL_FORMATS.has(extractor.value)
+      ? (rows: number[], cols: number[]) => void copySelectionAs(extractor, rows.map(at), cols, extractor.value)
+      : undefined;
   const matches = useMemo(
     () => (test ? findCells(order ?? Array.from({ length: rowCount }, (_, i) => i), columns.length, value, test) : []),
     [test, order, rowCount, columns.length, value],
@@ -248,7 +340,13 @@ export function DataView(props: DataViewProps) {
             driver={props.driver}
             sort={sort}
             onSort={onSort}
-            rowMenu={props.rowMenu && ((rows) => props.rowMenu!(rows.map(at)))}
+            copySelectedCells={copySelectedCells}
+            copyAs={extractor && ((rows) => sqlCopies(rows.map(at), extractor))}
+            rowMenu={(rows) => {
+              const own = props.rowMenu?.(rows.map(at)) ?? [];
+              const view = viewMenu(panel, onPanelChange, props.extractor);
+              return own.length ? [...own, { kind: "separator" }, ...view] : view;
+            }}
             rowNumber={(r) => (props.firstRowNumber ?? 1) + at(r)}
             copyFormat={props.copyFormat}
             onSelectionChange={setRange}
@@ -274,7 +372,7 @@ export function DataView(props: DataViewProps) {
           column={columns[filterAt.col]?.name ?? ""}
           values={distinctValues(Math.min(rowCount, fixedRows), value, filterAt.col)}
           checked={filter.get(filterAt.col) ?? null}
-          onToggle={(all, v, on) => setFilter((f) => toggleFilterValue(f, filterAt.col, all, v, on))}
+          onToggle={(v, on) => setFilter((f) => toggleFilterValue(f, filterAt.col, v, on))}
           onClear={() =>
             setFilter((f) => {
               const next = new Map(f);
@@ -413,13 +511,12 @@ function FilterPopup(props: {
   column: string;
   values: Array<{ value: Cell; count: number }>;
   checked: ReadonlySet<Cell> | null;
-  onToggle: (all: Cell[], v: Cell, on: boolean) => void;
+  onToggle: (v: Cell, on: boolean) => void;
   onClear: () => void;
   onClearAll: () => void;
   onClose: () => void;
 }) {
   const [query, setQuery] = useState("");
-  const all = props.values.map((v) => v.value);
   const q = query.trim().toLowerCase();
   const list = q ? props.values.filter((v) => (v.value ?? "<null>").toLowerCase().includes(q)) : props.values;
   return (
@@ -443,8 +540,8 @@ function FilterPopup(props: {
         {list.map(({ value: v, count }) => (
           <div key={v ?? "\u0000null"} className={styles.filterValue}>
             <Checkbox
-              checked={props.checked ? props.checked.has(v) : true}
-              onChange={(on) => props.onToggle(all, v, on)}
+              checked={props.checked?.has(v) ?? false}
+              onChange={(on) => props.onToggle(v, on)}
               label={v === null ? <span className={styles.null}>&lt;null&gt;</span> : v}
             />
             <span className={styles.filterCount}>{count}</span>
@@ -467,17 +564,6 @@ function FilterPopup(props: {
     </Popup>
   );
 }
-
-const AGGREGATE_ROWS: ReadonlyArray<[label: string, key: keyof ReturnType<typeof aggregates>]> = [
-  ["Count", "count"],
-  ["Distinct", "distinct"],
-  ["Nulls", "nulls"],
-  ["Sum", "sum"],
-  ["Avg", "avg"],
-  ["Median", "median"],
-  ["Min", "min"],
-  ["Max", "max"],
-];
 
 function SidePanel(props: {
   panel: DataPanel;
@@ -745,14 +831,13 @@ function AggregatesView({ range, value }: { range: GridRange; value: (row: numbe
   for (let r = range.top; r <= range.bottom; r++) rows.add(r);
   for (const r of rows) for (let c = range.left; c <= range.right; c++) cells.push(value(r, c));
   const a = aggregates(cells);
-  const show = (v: number | string | null) => (v === null ? "—" : typeof v === "number" ? formatNumber(v) : v);
   return (
     <table className={styles.aggregates}>
       <tbody>
         {AGGREGATE_ROWS.map(([label, key]) => (
           <tr key={key}>
             <th scope="row">{label}</th>
-            <td>{show(a[key])}</td>
+            <td>{aggregateText(a, key) ?? "—"}</td>
           </tr>
         ))}
       </tbody>

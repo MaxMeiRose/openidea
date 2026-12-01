@@ -259,6 +259,12 @@ const BASE_ATTRIBUTES: readonly AttributeDef[] = [
     fontStyle: true,
   },
   {
+    id: "gitAnnotationsLastCommit",
+    name: "Annotations › Last commit",
+    path: ["Git"],
+    fg: "--git-annotations-last-commit",
+  },
+  {
     id: "gitBranchChanged",
     name: "Project View › Changed decoration",
     path: ["Git"],
@@ -438,6 +444,7 @@ const BASE_ATTRIBUTES: readonly AttributeDef[] = [
 const JS = "JavaScript and TypeScript";
 const SCHEME_LANGUAGES = {
   csharp: "C#",
+  cpp: "C/C++",
   go: "Go",
   java: "Java",
   javascript: JS,
@@ -450,6 +457,7 @@ const SCHEME_LANGUAGE_SCOPES = { ...SCHEME_LANGUAGES, python: "Python" } as cons
 /** `data-language` of the editors a page styles, where they are not the page's own name. */
 const SCHEME_EDITORS: Record<string, readonly string[]> = {
   [JS]: ["JavaScript", "JSX", "TypeScript", "TSX", "Angular TypeScript"],
+  "C/C++": ["C", "C++"],
 };
 
 export const ATTRIBUTES: readonly AttributeDef[] = [
@@ -493,6 +501,18 @@ export const ATTRIBUTES: readonly AttributeDef[] = [
   ).map(([id, name, token]) => ({
     ...syn(`javascript.${id}`, name, [JS], token, { inherit: "type" }),
     language: JS,
+  })),
+  // IntelliJ's Java kinds of type: unset, they keep the class name's colour.
+  ...(
+    [
+      ["interface", "Classes › Interface name", "java-interface"],
+      ["abstractClass", "Classes › Abstract class name", "java-abstract-class"],
+      ["enum", "Classes › Enum name", "java-enum"],
+      ["typeParameter", "Classes › Type parameter", "java-type-parameter"],
+    ] as const
+  ).map(([id, name, token]) => ({
+    ...syn(`java.${id}`, name, ["Java"], token, { inherit: "type" }),
+    language: "Java",
   })),
   // IntelliJ's Kotlin page: calls of top-level functions, and enum entries (IntelliJ falls back to
   // static method and static field, which are a function call and a constant here).

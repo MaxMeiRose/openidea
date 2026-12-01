@@ -29,13 +29,17 @@ import {
   onIdeEvent,
   type OutlineItem,
   type References,
+  type Pos,
   type RequestId,
   type SymbolKind,
 } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { debounce, docOf, isUnavailable, lspRequest } from "./lsp";
+import { dedupeLocations } from "./navigation";
+import { overriddenMethods, overriddenReferences, type OutlineCache } from "./overriddenReferences";
 import { offsetToPos, posToOffset } from "./positions";
 import { featureBackoff, onLspRefresh, onServerSettled } from "./availability";
+import { inForeground, onForeground } from "./foreground";
 import { editorPrefs } from "@/platform/editorSettings";
 import { authorLabel, authorSummary, authorTooltip, blameFor, onBlameInvalidated } from "./authorLens";
 import { tx } from "@/platform/i18n";
@@ -118,7 +122,8 @@ export function lensTargets(items: readonly OutlineItem[]): LensTarget[] {
         out.push({
           name: it.name,
           line: it.selection_range.start.line,
-          col: it.selection_range.start.col,
+          // A CSS selector (`.button`): the name past `.` / `#`, where CSS Modules Kit maps the class.
+          col: it.selection_range.start.col + (/^[.#][\w-]/.test(it.name) ? 1 : 0),
           startLine: it.range.start.line,
           endLine: it.range.end.line,
         });
@@ -176,7 +181,7 @@ class UsagesLensPlugin {
   /** `${line}:${col}:${name}` → count, valid for `cacheDoc`. */
   private cache = new Map<string, { count: number; references: References | null }>();
   private cacheDoc: Text | null = null;
-  private outline: { doc: Text; targets: LensTarget[] } | null = null;
+  private outline: { doc: Text; items: OutlineItem[]; targets: LensTarget[] } | null = null;
   private generation = 0;
   private pending = new Set<RequestId>();
   /** Keys whose count came back incomplete (the server was indexing): not shown, asked again once it settles. */
@@ -188,7 +193,10 @@ class UsagesLensPlugin {
   private offSettled: () => void;
   private offBlame: () => void;
   private offChanges: () => void;
+  private offNavigation: () => void;
   private skipped = false;
+  /** A pass was cut short or held back by a foreground request, and runs once it is done. */
+  private yielded = false;
 
   constructor(private view: EditorView) {
     this.refresh();
@@ -204,6 +212,19 @@ class UsagesLensPlugin {
       this.refresh();
     });
     this.offBlame = onBlameInvalidated(() => this.refresh());
+    // Requests the user waits for go first (Go to Declaration, ⌥↵, a refactoring): counts search
+    // the whole project on the same server, so in-flight ones are cancelled and asked again once
+    // the user's request is done.
+    this.offNavigation = onForeground((foreground) => {
+      if (foreground) {
+        if (!this.pending.size) return;
+        this.cancel();
+        this.yielded = true;
+      } else if (this.yielded) {
+        this.yielded = false;
+        this.schedule();
+      }
+    });
     // Counts cover the whole project, so a change anywhere can outdate them
     // while this view is hidden and skips its passes: another document's edit
     // (the call sites) or a closed unsaved buffer, a backend patch (a
@@ -276,6 +297,10 @@ class UsagesLensPlugin {
     if (this.skipped) return;
     const doc = docOf(view);
     if (!doc) return;
+    if (inForeground()) {
+      this.yielded = true;
+      return;
+    }
     const gen = this.generation;
     const usagesWanted = usagesEnabled() && !isLibrarySource(doc);
     const usages = usagesWanted && !usagesBackoff.active(doc.doc);
@@ -298,7 +323,7 @@ class UsagesLensPlugin {
       if (this.outline?.doc !== text) {
         const items = await lspRequest(() => commands.docOutline(doc.doc), wanted);
         if (!wanted()) return;
-        this.outline = { doc: text, targets: lensTargets(items) };
+        this.outline = { doc: text, items, targets: lensTargets(items) };
       }
       const { from, to } = view.viewport;
       const firstLine = Math.max(0, text.lineAt(from).number - 1 - MARGIN_LINES);
@@ -310,7 +335,13 @@ class UsagesLensPlugin {
       const todo = usages ? visible.filter((t) => !this.cache.has(key(t)) && !this.incomplete.has(key(t))) : [];
       let unavailable = false;
       let retry = false;
+      // A base file is outlined once per pass, however many of its methods are overridden here.
+      const outlines: OutlineCache = new Map([[doc.path, Promise.resolve(this.outline.items)]]);
       for (let i = 0; i < todo.length && !unavailable; i += CONCURRENCY) {
+        if (inForeground()) {
+          this.yielded = true;
+          return;
+        }
         // oxlint-disable-next-line no-await-in-loop -- batched in groups of CONCURRENCY; a batch's flags decide whether the next batch runs
         await Promise.all(
           todo.slice(i, i + CONCURRENCY).map(async (t) => {
@@ -318,19 +349,26 @@ class UsagesLensPlugin {
               const refs = await currentReferences(async () => {
                 const request = nextRequestId();
                 try {
-                  return await lspRequest(() => {
-                    this.pending.add(request);
-                    // Counts stay in the server's scope; the popup widens their preloaded rows.
-                    return commands.lspReferences(
-                      request,
-                      doc.doc,
-                      { line: t.line, col: t.col },
-                      false,
-                      false,
-                      false,
-                      new Channel(),
-                    );
-                  }, wanted);
+                  // Opening candidate files for each count triggers expensive server analysis.
+                  // Only an explicit Find Usages should widen the server's scope.
+                  const references = (target: number, at: Pos) =>
+                    lspRequest(() => {
+                      this.pending.add(request);
+                      return commands.lspReferences(request, target, at, false, false, false, new Channel());
+                    }, wanted);
+                  const at = { line: t.line, col: t.col };
+                  const own = await references(doc.doc, at);
+                  if (!wanted()) return own;
+                  const methods = await overriddenMethods(doc.path, doc.doc, at, outlines);
+                  const inherited = await overriddenReferences(methods, references);
+                  if (!inherited.length) return own;
+                  return {
+                    ...own,
+                    locations: dedupeLocations([own, ...inherited].flatMap((r) => r.locations)),
+                    incomplete: [own, ...inherited].find((r) => r.incomplete)?.incomplete ?? null,
+                    stale: [own, ...inherited].some((r) => r.stale) || undefined,
+                    librariesSkipped: [own, ...inherited].some((r) => r.librariesSkipped) || own.librariesSkipped,
+                  };
                 } finally {
                   this.pending.delete(request);
                 }
@@ -438,6 +476,7 @@ class UsagesLensPlugin {
     this.offBlame();
     this.offChanges();
     this.cache.clear();
+    this.offNavigation();
     this.cancel();
   }
 }

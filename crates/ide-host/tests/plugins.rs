@@ -1391,6 +1391,65 @@ fn ungranted_capabilities_are_denied_not_trapped() {
     assert_eq!(f.workspace.text("src/notes.txt"), "one two three\nfour five\n");
 }
 
+/// A missing `agents` grant is an error the plugin can handle, not a trap.
+#[test]
+fn ungranted_agents_fork_is_denied_not_trapped() {
+    let f = fixture(Limits::default());
+    f.install(&misbehave_pkg());
+    let err = f
+        .host
+        .run_command("misbehave", "fork-session", Some("claude 11111111-2222-3333-4444-555555555555 /tmp"), f.inv())
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::PermissionDenied, "{err:?}");
+    assert!(err.message.contains("agents"), "{err:?}");
+    let info = f.host.info_of("misbehave").unwrap();
+    assert_eq!((info.status, info.stats.crashes), (PluginStatus::Active, 0), "the instance lives on");
+    assert_eq!(info.stats.errors, 0, "a missing grant is not the plugin failing");
+}
+
+/// With the `agents` grant the call reaches the core fork over a real project:
+/// an unknown session is the core's `not-found`, not a denial or a host stub.
+#[tokio::test]
+async fn granted_agents_fork_reaches_the_core() {
+    let f = fixture(Limits::default());
+    // Hermetic: the core scans the home transcript folders; a real ~/.codex with
+    // thousands of rollouts would time the command out.
+    // SAFETY: set before the Host reads HOME; nextest isolates this test's process.
+    unsafe { std::env::set_var("HOME", f._tmp.path().join("home")) };
+    let host = Arc::new(Host::new(HostConfig {
+        config_dir: f._tmp.path().join("config"),
+        data_dir: f._tmp.path().join("data"),
+        local_data_dir: f._tmp.path().join("local"),
+        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
+        syntax: Arc::default(),
+        sink_for: Box::new(|_| Arc::new(ide_core::NullSink)),
+        owner: |w| w,
+        runtime: tokio::runtime::Handle::current(),
+        project_environment: false,
+    }));
+    host.trust.decide(&f.project, true, false).unwrap();
+    host.open_project("main", &f.project).unwrap();
+    f.host.set_workspace(Some(Arc::new(HostWorkspace(Arc::downgrade(&host)))));
+
+    // `misbehave` with the `agents` grant, which needs API 1.18.
+    let pkg = f._tmp.path().join("misbehave-agents");
+    copy_dir(&misbehave_pkg(), &pkg);
+    let manifest = pkg.join("plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let text = text
+        .replace("required = [\"project.read\"]", "required = [\"project.read\", \"agents\"]")
+        .replace("engines.openidea = \"^1.0\"", "engines.openidea = \"^1.18\"");
+    std::fs::write(&manifest, text).unwrap();
+    f.install(&pkg);
+
+    let session = "11111111-2222-3333-4444-555555555555";
+    let arg = format!("claude {session} {}", f.project.to_str().unwrap());
+    let err = f.run("misbehave", "fork-session", Some(&arg)).unwrap_err();
+    assert!(err.contains("unknown claude session"), "{err}");
+    // Detached: the blocking close joins the LSP/index workers, which can stall under nextest.
+    host.close_project_detached("main");
+}
+
 /// A trap drops the instance, which restarts on next use after a
 /// backoff that doubles; only consecutive crashes stop the plugin.
 #[test]
@@ -1531,6 +1590,28 @@ fn misbehave_with_language(dir: &Path) -> PathBuf {
     pkg
 }
 
+/// A language activation fired before the plugin was there (a remote server gets the desktop's
+/// packages after the window opened its files; a plugin installed with such a file open)
+/// activates it once it loads; one that never fired doesn't.
+#[test]
+fn plugins_loaded_after_their_activation_event_fired_activate() {
+    use ide_extension::ActivationEvent;
+    let tmp = tempfile::tempdir().unwrap();
+    let host = Arc::new(
+        PluginHost::new(tmp.path().join("plugins"), Arc::new(|_: Option<&str>, _| {}), Limits::default()).unwrap(),
+    );
+    host.load_all();
+    host.startup_finished();
+    host.activation_event(&ActivationEvent::Language("other".into()), None);
+    host.install_from_dir(&misbehave_with_language(tmp.path()), &Consent::all()).unwrap();
+    assert_eq!(host.info_of("misbehave").unwrap().status, PluginStatus::Inactive);
+    host.uninstall("misbehave").unwrap();
+
+    host.activation_event(&ActivationEvent::Language("mis".into()), None);
+    host.install_from_dir(&misbehave_with_language(tmp.path()), &Consent::all()).unwrap();
+    assert!(eventually(|| host.info_of("misbehave").is_ok_and(|i| i.status == PluginStatus::Active)));
+}
+
 /// Edit-path calls stop waiting at the soft deadline (the result is
 /// dropped, the instance kept) and are interrupted at the hard one.
 #[test]
@@ -1652,7 +1733,7 @@ fn idle_instances_are_reclaimed_and_schedules_reactivate() {
     assert_eq!(f.host.instances(), 0);
     let info = f.host.info_of("misbehave").unwrap();
     assert_eq!((info.status, info.stats.reclaims), (PluginStatus::Inactive, 1));
-    assert_eq!(f.command_titles("misbehave").len(), 24, "contributions stay");
+    assert_eq!(f.command_titles("misbehave").len(), 25, "contributions stay");
     assert_eq!(f.run("misbehave", "echo", Some("y")).unwrap().as_deref(), Some("y"));
     assert_eq!(f.host.info_of("misbehave").unwrap().stats.activations, 2);
 
@@ -2272,6 +2353,45 @@ fn java_agent_loads_only_while_granted_and_unchanged() {
     f.host.set_capability("java-agent", "java.agent", true).unwrap();
     f.host.set_enabled("java-agent", false).unwrap();
     assert_eq!(launch(), (plain, vec![]));
+}
+
+/// A Java agent bound to an executor (`executor = "Hot Reload"`, API 1.18): the plugin's
+/// "Run/Debug with Hot Reload" launches get it, plain launches don't, and the same grant
+/// and jar pin apply.
+#[test]
+fn an_executor_bound_java_agent_loads_only_through_its_executor() {
+    let f = fixture(Limits::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = tmp.path().join("java-agent");
+    copy_dir(&sample("java-agent"), &pkg);
+    let manifest = std::fs::read_to_string(pkg.join("plugin.toml")).unwrap();
+    let manifest = manifest
+        .replace("^1.10", "^1.18")
+        .replace("args = \"mode=test\"", "args = \"mode=test\"\nexecutor = \"Hot Reload\"");
+    std::fs::write(pkg.join("plugin.toml"), manifest).unwrap();
+
+    let info = f.host.install_from_dir(&pkg, &Consent::default()).unwrap();
+    assert!(info.contributions.iter().any(|c| c.label == "fixture agent.jar=mode=test (Run with Hot Reload)"));
+    let agent = info.java_agent.expect("agent metadata");
+    assert_eq!(agent.executor.as_deref(), Some("Hot Reload"));
+    assert!(!agent.approved);
+    let source = f.host.java_agents();
+    let ungranted = ide_run::java_agent::for_executor(&source.agents(), None, Some("java-agent"));
+    assert!(ungranted.options.is_empty());
+    assert!(ungranted.notes[0].contains("needs the java.agent permission"), "{:?}", ungranted.notes);
+
+    f.host.set_capability("java-agent", "java.agent", true).unwrap();
+    let jar = dunce::canonicalize(f.installed("java-agent").join("agent/fixture agent.jar")).unwrap();
+    let option = format!("-javaagent:{}=mode=test", jar.display());
+    let plain = ide_run::java_agent::for_executor(&source.agents(), None, None);
+    assert_eq!(plain, ide_run::java_agent::Agents::default(), "a plain Run leaves it out");
+    let through = ide_run::java_agent::for_executor(&source.agents(), None, Some("java-agent"));
+    assert_eq!(through.options, [option]);
+    assert!(through.notes.is_empty());
+
+    f.host.set_enabled("java-agent", false).unwrap();
+    let gone = ide_run::java_agent::for_executor(&source.agents(), None, Some("java-agent"));
+    assert!(gone.options.is_empty() && gone.notes.len() == 1);
 }
 
 /// Compiled components are cached across runs (keyed by module and
@@ -2929,6 +3049,38 @@ fn official_ai_completion_cancels_superseded_requests() {
     assert!(times[9] < Duration::from_millis(500), "{times:?}");
 }
 
+/// Installed with the optional network permission refused (it is not ticked by
+/// default), a suggestion request says so in the window instead of failing silently.
+#[test]
+fn official_ai_completion_explains_a_refused_network_permission() {
+    let f = fixture(Limits::default());
+    f.host.install_from_dir(&official("ai-completion"), &Consent::default()).unwrap();
+    let (port, seen) = http_server(r#"{"choices":[{"text":"a + b\n"}]}"#, |_| Duration::ZERO);
+    f.run("openidea.ai-completion", "set-endpoint", Some(&format!("http://localhost:{port}"))).unwrap();
+    f.take_events();
+    let doc = ide_plugin::ProviderDocument {
+        path: f.project.join("src/a.rs"),
+        language: "rust".into(),
+        version: 1,
+        text: "let x = ".into(),
+    };
+    for _ in 0..2 {
+        assert!(f.host.provide_inline_completion(&doc, ide_core::Pos::new(0, 8), &Default::default()).is_none());
+    }
+    assert!(seen.lock().is_empty(), "denied before connecting");
+    let notices: Vec<String> = f
+        .take_events()
+        .into_iter()
+        .filter_map(|(_, e)| match e {
+            PluginEvent::Notification { level: NotificationLevel::Warning, body, .. } => Some(body),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "once: {notices:?}");
+    assert!(notices[0].contains("Settings › Plugins › AI Completion"), "{notices:?}");
+    assert_eq!(f.status("openidea.ai-completion"), PluginStatus::Active, "not a crash");
+}
+
 /// Checkstyle: a save runs the approved `checkstyle` and publishes
 /// diagnostics; quick fixes come through the code-action provider; saving
 /// again cancels the check still running.
@@ -3455,6 +3607,43 @@ fn settings_actions_choose_their_layer_without_losing_the_project() {
         assert_eq!(result["profiles"][0]["name"], name);
         assert_eq!(result["hasProject"], true);
     }
+}
+
+/// API 1.19: a plugin opens Settings at its own node, one of its declared pages or its
+/// permissions, in the invoking window; it can't name a page it doesn't declare. Its
+/// `[capabilities.reasons]` come with the permissions, translated.
+#[test]
+fn plugins_open_their_own_settings_and_explain_their_permissions() {
+    let f = fixture(Limits::default());
+    let info = f.install(&sample("settings-pages"));
+    let net = info.capabilities.iter().find(|c| c.id == "net:api.example.com").unwrap();
+    assert_eq!(net.reason.as_deref(), Some("Tests a model profile against the provider's API."));
+    assert_eq!(net.reason_locales.get("zh-CN").map(String::as_str), Some("用服务商的 API 测试模型配置。"));
+    assert!(net.description.contains("api.example.com"), "the host's description stays: {}", net.description);
+
+    let opened = |f: &Fixture| {
+        f.take_events().into_iter().find_map(|(client, e)| match e {
+            PluginEvent::OpenSettings { plugin_id, page, permissions } => Some((client, plugin_id, page, permissions)),
+            _ => None,
+        })
+    };
+    f.take_events();
+    let main = Some("main".to_owned());
+    let id = "settings-pages".to_owned();
+    f.run("settings-pages", "open-settings", None).unwrap();
+    assert_eq!(opened(&f), Some((main.clone(), id.clone(), None, false)));
+    f.run("settings-pages", "open-settings", Some("llm")).unwrap();
+    assert_eq!(opened(&f), Some((main.clone(), id.clone(), Some("llm".into()), false)));
+    f.run("settings-pages", "open-permissions", None).unwrap();
+    assert_eq!(opened(&f), Some((main, id, None, true)));
+
+    let err = f.run("settings-pages", "open-settings", Some("Plugins")).unwrap_err();
+    assert!(err.contains("declares no settings page"), "{err}");
+    assert_eq!(opened(&f), None);
+    // Without a window there is nowhere to open it.
+    let no_window = Invocation { client: None, ..f.inv() };
+    assert!(f.host.run_command("settings-pages", "open-permissions", None, no_window).is_err());
+    assert_eq!(opened(&f), None);
 }
 
 /// A tree filled from a pinned program's output, and a terminal for the
@@ -6125,6 +6314,7 @@ fn files_changed_wakes_idle_once_and_keeps_every_delta() {
                 created: vec![to_ipc(&f.project.join(format!("新建😀-{i}.rs")))],
                 modified: vec![to_ipc(&f.project.join("shared.rs"))],
                 removed: vec![to_ipc(&f.project.join("gone.rs"))],
+                ..Default::default()
             })],
         );
     }
@@ -6262,6 +6452,7 @@ fn files_changed_filters_each_category_before_waking_idle_plugins() {
             created: vec![path("src/unrelated.rs")],
             modified: vec![path("notes.txt")],
             removed: vec![path("elsewhere/a.yaml")],
+            ..Default::default()
         })],
     );
     f.host.flush_events();
@@ -6272,6 +6463,7 @@ fn files_changed_filters_each_category_before_waking_idle_plugins() {
             created: vec![path("config/new.yaml"), path("src/unrelated.rs")],
             modified: vec![path("config/changed.yaml"), path("notes.txt")],
             removed: vec![path("config/gone.yaml"), path("elsewhere/a.yaml")],
+            ..Default::default()
         })],
     );
     f.host.flush_events();
@@ -6284,6 +6476,7 @@ fn files_changed_filters_each_category_before_waking_idle_plugins() {
             created: vec![path("config/new.yaml")],
             modified: vec![path("config/changed.yaml")],
             removed: vec![path("config/gone.yaml")],
+            ..Default::default()
         }]
     );
 }
@@ -6404,6 +6597,58 @@ fn api14_denies_new_privileges_and_requires_an_invoking_window() {
     assert!(f.run("api14", "undeclared-secret", Some("value")).unwrap_err().contains("undeclared"));
     f.run("api14", "delete-secret", None).unwrap();
     assert_eq!(f.host.declared_secret("api14", "token"), None);
+}
+
+/// `net.fetch-stream`: the body is read as it arrives, so a plugin gets the
+/// first server-sent event while the server is still sending (here it never
+/// finishes), and a short body ends with `done`. The same grants as `fetch`.
+#[test]
+fn fetch_stream_reads_events_before_the_body_ends() {
+    use std::io::{BufRead, BufReader, Write};
+    let f = fixture(Limits::default());
+    f.host.install_from_dir(&sample("api14"), &Consent::default()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for (n, stream) in listener.incoming().flatten().enumerate() {
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let mut stream = stream;
+                let chunk = |stream: &mut std::net::TcpStream, s: &str| {
+                    write!(stream, "{:x}\r\n{s}\r\n", s.len()).and_then(|()| stream.flush())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                );
+                let _ = chunk(&mut stream, "data: one\n\nevent: delta\ndata: t");
+                if n == 0 {
+                    // Never ends: only streaming lets the plugin see "one" in time.
+                    std::thread::sleep(Duration::from_secs(30));
+                    return;
+                }
+                let _ = chunk(&mut stream, "wo\n\n");
+                let _ = write!(stream, "0\r\n\r\n");
+            });
+        }
+    });
+    let url = format!("http://localhost:{port}/events");
+
+    let err = f.run("api14", "fetch-stream", Some(&format!("1 {url}"))).unwrap_err();
+    assert!(err.contains("net:localhost") && err.contains("not granted"), "{err}");
+    f.host.set_capability("api14", "net:localhost", true).unwrap();
+
+    let started = std::time::Instant::now();
+    let out = f.run("api14", "fetch-stream", Some(&format!("1 {url}"))).unwrap();
+    assert_eq!(out.as_deref(), Some("200|message:one"));
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+
+    let out = f.run("api14", "fetch-stream", Some(&format!("3 {url}"))).unwrap();
+    assert_eq!(out.as_deref(), Some("200|message:one|delta:two|done"));
 }
 
 /// `net:ask`: a first request to a host outside the manifest asks the user
@@ -6527,6 +6772,273 @@ fn net_ask_session_hosts_are_ephemeral_and_cleared_with_plugin_grants() {
     let err = f.host.run_command("api14", "fetch", Some(&url), Invocation::default()).unwrap_err();
     assert!(err.message.contains("not granted"), "{err:?}");
     assert_eq!(seen.lock().len(), 9);
+}
+
+/// Sets a plugin's global setting value in the test workspace.
+fn set_setting(f: &Fixture, plugin: &str, value: &str) {
+    let mut map = serde_json::Map::new();
+    map.insert("server".into(), serde_json::Value::String(value.into()));
+    f.workspace.global_settings.lock().insert(plugin.to_owned(), map);
+}
+
+fn net_setting_of<'a>(info: &'a PluginInfo, setting: &str) -> Option<&'a PluginNetSetting> {
+    info.net_settings.iter().find(|s| s.setting == setting && !s.http)
+}
+
+fn http_setting_of<'a>(info: &'a PluginInfo, setting: &str) -> Option<&'a PluginNetSetting> {
+    info.net_settings.iter().find(|s| s.setting == setting && s.http)
+}
+
+/// `net:setting:` grants: the host is approved in Settings, materializes while
+/// the setting holds it, replaces and clears with it, and never asks at
+/// request time — a pending host stays denied without a dialog (#3809).
+#[test]
+fn net_setting_grants_approve_replace_and_clear_with_the_setting() {
+    use ide_extension::ledger::{Ledger, Subject};
+    let f = fixture(Limits::default());
+    f.install(&sample("net-setting"));
+    let subject = Subject::Installed("netsetting".into());
+    let (port, seen) = http_server("relay ok", |_| Duration::ZERO);
+    let url = format!("http://127.0.0.1:{port}/");
+
+    // Unset: denied exactly as today, unattended and attended, no dialog.
+    let err = f.run("netsetting", "fetch", Some(&url)).unwrap_err();
+    assert!(err.contains("net:127.0.0.1") && err.contains("not granted"), "{err}");
+    let err = f.host.run_command("netsetting", "fetch", Some(&url), Invocation::default()).unwrap_err();
+    assert!(err.message.contains("not granted"), "{err:?}");
+    assert!(!f.take_events().iter().any(|(_, e)| matches!(e, PluginEvent::PromptRequested { .. })));
+    assert_eq!(seen.lock().len(), 0);
+
+    // Approved when the value is applied in Settings: the host materializes.
+    set_setting(&f, "netsetting", &url);
+    // The host the user was shown must still be the setting's value: a value
+    // the plugin wrote after the dialog opened is not approved in its place.
+    let err = f.host.approve_net_setting("netsetting", "server", false, "jira.corp.example").unwrap_err();
+    assert!(err.message.contains("now holds 127.0.0.1"), "{err:?}");
+    assert_eq!(net_setting_of(&f.host.info_of("netsetting").unwrap(), "server").unwrap().host, None);
+    f.host.approve_net_setting("netsetting", "server", false, "127.0.0.1").unwrap();
+    let info = f.host.info_of("netsetting").unwrap();
+    let entry = net_setting_of(&info, "server").unwrap();
+    assert_eq!(entry.host.as_deref(), Some("127.0.0.1"));
+    assert_eq!(entry.pending, None);
+    assert_eq!(seen.lock().len(), 0);
+    for invocation in [f.inv(), Invocation::default()] {
+        let result = f.host.run_command("netsetting", "fetch", Some(&url), invocation).unwrap();
+        assert_eq!(result.as_deref(), Some("relay ok"));
+    }
+    assert_eq!(seen.lock().len(), 2);
+    assert!(!f.take_events().iter().any(|(_, e)| matches!(e, PluginEvent::PromptRequested { .. })));
+    assert_eq!(
+        Ledger::load(&f.plugins_dir).get(&subject).unwrap().setting_hosts.get("net:setting:server").map(String::as_str),
+        Some("127.0.0.1")
+    );
+
+    // A value that changed anywhere else is not approved: pending, and a call
+    // to it is denied without a dialog — unattended and from a window.
+    set_setting(&f, "netsetting", "jira.corp.example");
+    let info = f.host.info_of("netsetting").unwrap();
+    let entry = net_setting_of(&info, "server").unwrap();
+    assert_eq!(entry.host, None);
+    assert_eq!(entry.pending.as_deref(), Some("jira.corp.example"));
+    let err = f.run("netsetting", "fetch", Some("http://jira.corp.example/")).unwrap_err();
+    assert!(err.contains("not granted"), "{err}");
+    let err = f
+        .host
+        .run_command("netsetting", "fetch", Some("http://jira.corp.example/"), Invocation::default())
+        .unwrap_err();
+    assert!(err.message.contains("not granted"), "{err:?}");
+    assert!(!f.take_events().iter().any(|(_, e)| matches!(e, PluginEvent::PromptRequested { .. })));
+    assert_eq!(seen.lock().len(), 2);
+
+    // The old host no longer materializes either: it is not the setting's value.
+    f.host.set_enabled("netsetting", false).unwrap();
+    f.host.set_enabled("netsetting", true).unwrap();
+    let err = f.run("netsetting", "fetch", Some(&url)).unwrap_err();
+    assert!(err.contains("not granted"), "{err}");
+    assert_eq!(seen.lock().len(), 2);
+
+    // The Approve action replaces the approval only after the user confirms it.
+    f.host.approve_net_setting("netsetting", "server", false, "jira.corp.example").unwrap();
+    let info = f.host.info_of("netsetting").unwrap();
+    let entry = net_setting_of(&info, "server").unwrap();
+    assert_eq!(entry.host.as_deref(), Some("jira.corp.example"));
+    assert_eq!(entry.pending, None);
+    assert_eq!(
+        Ledger::load(&f.plugins_dir).get(&subject).unwrap().setting_hosts.get("net:setting:server").map(String::as_str),
+        Some("jira.corp.example")
+    );
+    // And the old loopback host stays denied now.
+    let err = f.run("netsetting", "fetch", Some(&url)).unwrap_err();
+    assert!(err.contains("not granted"), "{err}");
+    assert_eq!(seen.lock().len(), 2);
+
+    // Revoking the manifest grant drops the record; granting it back asks for
+    // a fresh approval.
+    f.host.set_capability("netsetting", "net:setting:server", false).unwrap();
+    assert!(Ledger::load(&f.plugins_dir).get(&subject).unwrap().setting_hosts.is_empty());
+    f.host.set_capability("netsetting", "net:setting:server", true).unwrap();
+    let info = f.host.info_of("netsetting").unwrap();
+    let entry = net_setting_of(&info, "server").unwrap();
+    assert_eq!(entry.host, None);
+    assert_eq!(entry.pending.as_deref(), Some("jira.corp.example"));
+
+    // Clearing the setting removes the grant.
+    f.host.approve_net_setting("netsetting", "server", false, "jira.corp.example").unwrap();
+    set_setting(&f, "netsetting", "");
+    f.host.forget_net_setting("netsetting", "server", false).unwrap();
+    assert!(Ledger::load(&f.plugins_dir).get(&subject).unwrap().setting_hosts.is_empty());
+    let info = f.host.info_of("netsetting").unwrap();
+    let entry = net_setting_of(&info, "server").unwrap();
+    assert_eq!(entry.host, None);
+    assert_eq!(entry.pending, None);
+    let err = f
+        .host
+        .run_command("netsetting", "fetch", Some("http://jira.corp.example/"), Invocation::default())
+        .unwrap_err();
+    assert!(err.message.contains("not granted"), "{err:?}");
+    assert_eq!(seen.lock().len(), 2);
+}
+
+/// `net.http:setting:` reaches plain HTTP on a non-loopback address; its
+/// record is kept per transport, next to the HTTPS one.
+#[test]
+fn net_http_setting_grants_reach_plain_http_per_transport() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let f = fixture(Limits::default());
+    f.install(&sample("net-setting"));
+    // 127.0.0.2 is this machine's loopback too, but not in the loopback list
+    // of `net_capability`: its plain HTTP needs the `net.http:` grant.
+    // macOS only configures 127.0.0.1 on lo0 by default.
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.2:0") else {
+        eprintln!("skipped: 127.0.0.2 is not bound to a loopback interface here");
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.2:{port}/");
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    {
+        let seen = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                let mut line = String::new();
+                let mut len = 0;
+                loop {
+                    let read = reader.read_line(&mut line).unwrap_or(0);
+                    if read == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                let mut req = vec![0; len];
+                let _ = reader.read_exact(&mut req);
+                let body = "plain ok";
+                // Recorded before the reply: the client may assert as soon as it reads it.
+                seen.lock().push("served".into());
+                let _ = writer.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+    }
+
+    // Plain HTTP elsewhere stays out of the ask flow entirely, unattended and attended.
+    let err = f.run("netsetting", "fetch", Some(&url)).unwrap_err();
+    assert!(err.contains("net.http:127.0.0.2") && err.contains("not granted"), "{err}");
+    assert!(!f.take_events().iter().any(|(_, e)| matches!(e, PluginEvent::PromptRequested { .. })));
+
+    // Approved for the `net.http:` transport only: the record is its own.
+    set_setting(&f, "netsetting", &url);
+    f.host.approve_net_setting("netsetting", "server", true, "127.0.0.2").unwrap();
+    let info = f.host.info_of("netsetting").unwrap();
+    let entry = http_setting_of(&info, "server").unwrap();
+    assert_eq!(entry.host.as_deref(), Some("127.0.0.2"));
+    assert!(entry.http);
+    // The HTTPS transport has no approval of its own: the setting's host is pending there.
+    let https = net_setting_of(&info, "server").unwrap();
+    assert_eq!(https.host, None);
+    assert_eq!(https.pending.as_deref(), Some("127.0.0.2"));
+    for invocation in [f.inv(), Invocation::default()] {
+        let result = f.host.run_command("netsetting", "fetch", Some(&url), invocation).unwrap();
+        assert_eq!(result.as_deref(), Some("plain ok"));
+    }
+    assert_eq!(seen.lock().len(), 2);
+    assert!(!f.take_events().iter().any(|(_, e)| matches!(e, PluginEvent::PromptRequested { .. })));
+
+    // A `net:` grant for the same host would not cover plain HTTP; without the
+    // `net.http:` approval the request stays denied (redirect rules unchanged).
+    f.host.forget_net_setting("netsetting", "server", true).unwrap();
+    let err = f.host.run_command("netsetting", "fetch", Some(&url), Invocation::default()).unwrap_err();
+    assert!(err.message.contains("net.http:127.0.0.2") && err.message.contains("not granted"), "{err:?}");
+    assert_eq!(seen.lock().len(), 2);
+}
+
+/// On a remote host, a setting-derived approval is kept for the session only,
+/// like the `net:ask` answers (#3809).
+#[test]
+fn net_setting_approvals_are_session_only_on_remote_hosts() {
+    use ide_extension::ledger::{Ledger, Subject};
+    let f = fixture(Limits::default());
+    f.host.set_net_hosts_session_only();
+    f.install(&sample("net-setting"));
+    let subject = Subject::Installed("netsetting".into());
+    let (port, seen) = http_server("session ok", |_| Duration::ZERO);
+    let url = format!("http://127.0.0.1:{port}/");
+
+    set_setting(&f, "netsetting", &url);
+    f.host.approve_net_setting("netsetting", "server", false, "127.0.0.1").unwrap();
+    for invocation in [f.inv(), Invocation::default()] {
+        let result = f.host.run_command("netsetting", "fetch", Some(&url), invocation).unwrap();
+        assert_eq!(result.as_deref(), Some("session ok"));
+    }
+    assert_eq!(seen.lock().len(), 2);
+    assert!(Ledger::load(&f.plugins_dir).get(&subject).unwrap().setting_hosts.is_empty());
+
+    // Nothing was written: the approval dies with the session (disable/enable).
+    f.host.set_enabled("netsetting", false).unwrap();
+    f.host.set_enabled("netsetting", true).unwrap();
+    let err = f.host.run_command("netsetting", "fetch", Some(&url), Invocation::default()).unwrap_err();
+    assert!(err.message.contains("not granted"), "{err:?}");
+    assert!(!f.take_events().iter().any(|(_, e)| matches!(e, PluginEvent::PromptRequested { .. })));
+    assert_eq!(seen.lock().len(), 2);
+}
+
+/// A `net:setting:` grant must name a `string` setting in the plugin's own
+/// schema; checked at install like the other manifest checks (#3809).
+#[test]
+fn a_setting_grant_needs_a_string_setting_in_the_own_schema() {
+    let f = fixture(Limits::default());
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("net-setting-bad");
+    copy_dir(&sample("net-setting"), &pkg);
+    let manifest = pkg.join("plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replace("net:setting:server", "net:setting:missing")).unwrap();
+    let err = f.host.install_from_dir(&pkg, &Consent::all()).unwrap_err();
+    assert!(err.message.contains("`net:setting:missing`") && err.message.contains("string"), "{err:?}");
+
+    let pkg = dir.path().join("net-setting-number");
+    copy_dir(&sample("net-setting"), &pkg);
+    let schema = pkg.join("settings.json");
+    let text = std::fs::read_to_string(&schema).unwrap();
+    std::fs::write(
+        &schema,
+        text.replace(
+            "\"type\":\"string\",\"title\":\"Server\",\"default\":\"\"",
+            "\"type\":\"number\",\"title\":\"Server\",\"default\":0",
+        ),
+    )
+    .unwrap();
+    let err = f.host.install_from_dir(&pkg, &Consent::all()).unwrap_err();
+    assert!(err.message.contains("net:setting:server") && err.message.contains("string"), "{err:?}");
 }
 
 /// Runs api14's `fetch` in its window; once the `net:ask` question arrives,
@@ -7626,7 +8138,7 @@ fn contributes_skills_needs_api_1_15_and_warns_without_failing_plugin_on_bad_ent
         "id = \"acme.mixed-skills\"\n\
          name = \"Mixed Skills\"\n\
          version = \"1.0.0\"\n\
-         engines.openidea = \"^1.15\"\n\n\
+         engines.openidea = \"^1.18\"\n\n\
          [[contributes.skills]]\npath = \"skills/good-skill/SKILL.md\"\n\
          [[contributes.skills]]\npath = \"../outside/SKILL.md\"\n\
          [[contributes.skills]]\npath = \"skills/not-skill-md/README.md\"\n\
@@ -7657,4 +8169,21 @@ fn contributes_skills_needs_api_1_15_and_warns_without_failing_plugin_on_bad_ent
     let dirs = f.host.skill_dirs(Some(&f.project), true);
     assert_eq!(dirs.len(), 1);
     assert!(dirs[0].ends_with("skills/good-skill"), "{dirs:?}");
+}
+
+#[test]
+fn restricting_a_project_without_its_plugins_announces_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let events: Events = Arc::default();
+    let sink = {
+        let events = events.clone();
+        move |client: Option<&str>, e: PluginEvent| events.lock().push((client.map(str::to_owned), e))
+    };
+    let host = PluginHost::new(tmp.path().join("plugins"), Arc::new(sink), Limits::default()).unwrap();
+    host.load_all();
+    events.lock().clear();
+    // A restricted window lists the plugins, which restricts its project again each time.
+    host.restrict_project(tmp.path());
+    host.restrict_project(tmp.path());
+    assert!(!events.lock().iter().any(|(_, e)| matches!(e, PluginEvent::CommandsChanged)));
 }

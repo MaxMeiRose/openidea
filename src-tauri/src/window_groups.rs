@@ -1,6 +1,4 @@
 //! Desktop adapter for application-drawn project tabs. Each member retains its WebView and services.
-use crate::windows::WorkbenchWindows;
-
 use crate::{
     state::AppState,
     windows::{self, WindowsState},
@@ -18,6 +16,11 @@ mod frames;
 
 type Group = ide_workspace::window_groups::WindowGroup;
 
+fn is_project_window(app: &AppHandle, label: &str) -> bool {
+    let state = app.state::<AppState>();
+    state.remote_dev.get(label).is_some() || state.project(label).is_ok_and(|p| !p.light)
+}
+
 #[derive(Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowTab {
@@ -25,6 +28,8 @@ pub struct WindowTab {
     pub name: String,
     pub root: Option<ide_core::IpcPath>,
     pub current: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_host: Option<String>,
 }
 
 pub fn current(app: &AppHandle, caller: &str) -> Vec<WindowTab> {
@@ -35,24 +40,42 @@ pub fn current(app: &AppHandle, caller: &str) -> Vec<WindowTab> {
         .members
         .iter()
         .filter_map(|label| {
-            let window = app.workbench_window(label)?;
-            let project = host.project(label).ok();
-            let name = project.as_ref().map(|p| ide_host::ops::project::info(p).display_name).unwrap_or_else(|| {
-                // Taken its launch but not finished opening: name the tab after that project.
-                state
-                    .pending(label)
-                    .and_then(|launch| launch.project)
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .unwrap_or_else(|| window.title().unwrap_or_default())
-            });
-            Some(WindowTab {
-                label: label.clone(),
-                name,
-                root: project.map(|p| p.root.clone().into()),
-                current: label == caller,
-            })
+            let window = app.get_webview_window(label)?;
+            let (name, root, remote_host) = if let Some(c) = host.remote_dev.get(label) {
+                let loc = crate::remote_dev::remote_location(&c.target, &c.root);
+                (c.display_name.clone(), Some(PathBuf::from(loc).into()), Some(c.host.clone()))
+            } else if let Ok(p) = host.project(label) {
+                (ide_host::ops::project::info(&p).display_name, Some(p.root.clone().into()), None)
+            } else if let Some(launch) = state.pending(label) {
+                if let Some(remote) = launch.remote {
+                    let loc = crate::remote_dev::remote_location(&remote.target, &remote.path);
+                    let name = remote
+                        .path
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| window.title().unwrap_or_default());
+                    (name, Some(PathBuf::from(loc).into()), None)
+                } else {
+                    let name = launch
+                        .project
+                        .as_ref()
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| window.title().unwrap_or_default());
+                    (name, launch.project, None)
+                }
+            } else {
+                (window.title().unwrap_or_default(), None, None)
+            };
+            Some(WindowTab { label: label.clone(), name, root, current: label == caller, remote_host })
         })
         .collect()
+}
+
+pub(crate) fn notify_changed(app: &AppHandle) {
+    changed(app);
 }
 
 fn changed(app: &AppHandle) {
@@ -77,7 +100,7 @@ pub fn toggle_fullscreen(window: &WebviewWindow) -> IdeResult<bool> {
 }
 
 pub fn select(app: &AppHandle, caller: &str, target: &str) -> IdeResult<()> {
-    let to = app.workbench_window(target).ok_or_else(|| IdeError::not_found("Window closed"))?;
+    let to = app.get_webview_window(target).ok_or_else(|| IdeError::not_found("Window closed"))?;
     let state = app.state::<WindowsState>();
     let previous = state.groups.lock().select(caller, target)?;
     #[cfg(target_os = "macos")]
@@ -87,7 +110,7 @@ pub fn select(app: &AppHandle, caller: &str, target: &str) -> IdeResult<()> {
     if result.is_err() {
         let _ = state.groups.lock().select(caller, &previous.selected);
         #[cfg(target_os = "macos")]
-        if let Some(window) = app.workbench_window(&previous.selected) {
+        if let Some(window) = app.get_webview_window(&previous.selected) {
             let _ = native_select(app, &previous, &window);
         }
         #[cfg(not(target_os = "macos"))]
@@ -105,8 +128,8 @@ pub fn select(app: &AppHandle, caller: &str, target: &str) -> IdeResult<()> {
 /// Shows `to` as the selected tab of the group's native tab group.
 #[cfg(target_os = "macos")]
 fn native_select(app: &AppHandle, group: &Group, to: &WebviewWindow) -> IdeResult<()> {
-    let members = group.members.iter().filter_map(|m| app.workbench_window(m)).collect();
-    let anchor = app.workbench_window(&group.selected).unwrap_or_else(|| to.clone());
+    let members = group.members.iter().filter_map(|m| app.get_webview_window(m)).collect();
+    let anchor = app.get_webview_window(&group.selected).unwrap_or_else(|| to.clone());
     to.unminimize().map_err(|e| IdeError::internal(e.to_string()))?;
     crate::macos::sync_tab_group(members, &anchor, to).map_err(|e| IdeError::internal(e.to_string()))
 }
@@ -118,37 +141,90 @@ pub fn join(app: &AppHandle, anchor: &str, new_window: &str) -> IdeResult<()> {
 }
 
 pub fn merge(app: &AppHandle, caller: &str) -> IdeResult<()> {
-    let members = windows::project_window_labels(app)
-        .into_iter()
-        .filter(|label| app.state::<AppState>().project(label).is_ok_and(|p| !p.light))
-        .collect::<Vec<_>>();
+    let all_windows = windows::project_window_labels(app);
+    let members =
+        ide_workspace::window_groups::merge_candidates(&all_windows, caller, |label| is_project_window(app, label));
     if members.len() < 2 || !members.iter().any(|label| label == caller) {
         return Err(IdeError::invalid("Open at least two project windows to create a window group"));
     }
     // Native fullscreen puts each window in a separate Space; leave it before grouping.
     for label in &members {
-        if let Some(window) = app.workbench_window(label) {
+        if let Some(window) = app.get_webview_window(label) {
             window.set_fullscreen(false).map_err(|e| IdeError::internal(e.to_string()))?;
         }
     }
-    app.state::<WindowsState>().groups.lock().merge(members, caller)?;
+    // If a member is currently grouped with a window outside `members` (e.g. a non-project
+    // window), separate it from that native/frame group before merging.
+    let state = app.state::<WindowsState>();
+    let member_set: HashSet<&str> = members.iter().map(String::as_str).collect();
+    let (split_members, leftover_survivors): (Vec<String>, Vec<String>) = {
+        let groups = state.groups.lock();
+        let mut split = Vec::new();
+        let mut survivors = Vec::new();
+        for group in groups.groups() {
+            let has_in = group.members.iter().any(|m| member_set.contains(m.as_str()));
+            let has_out = group.members.iter().any(|m| !member_set.contains(m.as_str()));
+            if has_in && has_out {
+                for m in &group.members {
+                    if member_set.contains(m.as_str()) {
+                        split.push(m.clone());
+                    }
+                }
+                if member_set.contains(group.selected.as_str())
+                    && let Some(survivor) = group.members.iter().find(|m| !member_set.contains(m.as_str()))
+                {
+                    survivors.push(survivor.clone());
+                }
+            }
+        }
+        (split, survivors)
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &leftover_survivors;
+        for label in &split_members {
+            if let Some(window) = app.get_webview_window(label) {
+                crate::macos::move_tab_to_new_window(&window).map_err(|e| IdeError::internal(e.to_string()))?;
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &split_members;
+        for label in &leftover_survivors {
+            if let Some(window) = app.get_webview_window(label) {
+                let _ = window.show();
+            }
+        }
+    }
+    state.groups.lock().merge(members, caller)?;
     select(app, caller, caller)
 }
+
+#[cfg(target_os = "macos")]
+static DEFERRED_DETACH: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
 
 pub fn detach(app: &AppHandle, caller: &str) -> IdeResult<()> {
     let err = |e: tauri::Error| IdeError::internal(e.to_string());
     let state = app.state::<WindowsState>();
+    #[cfg(target_os = "macos")]
+    if state.groups.lock().group(caller).is_some()
+        && app.get_webview_window(caller).is_some_and(|w| crate::macos::fullscreen_in_background(&w))
+    {
+        DEFERRED_DETACH.lock().push(caller.to_owned());
+        return Ok(());
+    }
     let Some(next) = state.groups.lock().detach(caller) else {
         changed(app);
         return Ok(());
     };
-    let window = app.workbench_window(caller);
+    let window = app.get_webview_window(caller);
     // A tab moved out of a fullscreen group stays fullscreen in a Space of its own.
     #[cfg(target_os = "macos")]
     if let Some(window) = &window {
         crate::macos::move_tab_to_new_window(window).map_err(err)?;
     }
-    if let Some(next) = app.workbench_window(&next) {
+    if let Some(next) = app.get_webview_window(&next) {
         #[cfg(target_os = "macos")]
         if state.groups.lock().group(next.label()).is_some() {
             select(app, next.label(), next.label())?;
@@ -166,6 +242,14 @@ pub fn detach(app: &AppHandle, caller: &str) -> IdeResult<()> {
     }
     changed(app);
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn detach_deferred(app: &AppHandle) {
+    let labels = std::mem::take(&mut *DEFERRED_DETACH.lock());
+    for label in labels {
+        let _ = detach(app, &label);
+    }
 }
 
 pub fn destroyed(app: &AppHandle, caller: &str) {
@@ -186,12 +270,12 @@ pub fn destroyed(app: &AppHandle, caller: &str) {
     let more_closing = state.has_other_pending_closes(caller);
     if !state.quitting() {
         if let Some(keep) = batch_done_keep {
-            if let Some(window) = app.workbench_window(&keep)
+            if let Some(window) = app.get_webview_window(&keep)
                 && !window.is_focused().unwrap_or(false)
             {
                 windows::focus(&window);
             }
-        } else if !next_closing && let Some(window) = next.as_deref().and_then(|label| app.workbench_window(label)) {
+        } else if !next_closing && let Some(window) = next.as_deref().and_then(|label| app.get_webview_window(label)) {
             windows::focus(&window);
         }
         if !more_closing {
@@ -247,7 +331,7 @@ pub fn close_tabs(app: &AppHandle, caller: &str, keep: &str, labels: Vec<String>
     }
     let mut any_sent = false;
     for label in targets {
-        if let Some(window) = app.workbench_window(&label)
+        if let Some(window) = app.get_webview_window(&label)
             && window.close().is_ok()
         {
             any_sent = true;
@@ -260,7 +344,7 @@ pub fn close_tabs(app: &AppHandle, caller: &str, keep: &str, labels: Vec<String>
     }
     if !any_sent {
         *state.tab_closes.lock() = None;
-        if let Some(window) = app.workbench_window(keep) {
+        if let Some(window) = app.get_webview_window(keep) {
             windows::focus(&window);
         }
     }
@@ -284,7 +368,7 @@ pub fn cancel_close(app: &AppHandle, caller: &str) {
     // For a red-button group close where this tab stayed open (e.g. returned to Welcome),
     // select it so closing siblings disappear behind it without flashing.
     if state.groups.lock().group(caller).is_some()
-        && let Some(window) = app.workbench_window(caller)
+        && let Some(window) = app.get_webview_window(caller)
     {
         windows::focus(&window);
     }
@@ -351,7 +435,7 @@ pub async fn ready_to_close(app: &AppHandle, window: &WebviewWindow) -> bool {
 
         let (cohort, keep_label) = close_cohort(app, &state, label);
         let any_undecided =
-            cohort.iter().any(|peer| peer != label && app.workbench_window(peer).is_some() && !state.is_ready(peer));
+            cohort.iter().any(|peer| peer != label && app.get_webview_window(peer).is_some() && !state.is_ready(peer));
 
         if !any_undecided {
             finish_cohort_visuals(app, &state, label, &cohort, keep_label.as_deref());
@@ -431,7 +515,7 @@ fn finish_cohort_visuals(
 ) {
     if state.quitting() {
         let to_hide = state.claim_hide(cohort);
-        let windows: Vec<_> = to_hide.into_iter().filter_map(|l| app.workbench_window(&l)).collect();
+        let windows: Vec<_> = to_hide.into_iter().filter_map(|l| app.get_webview_window(&l)).collect();
         windows::hide_windows(windows);
         return;
     }
@@ -441,7 +525,7 @@ fn finish_cohort_visuals(
         let all_closing = group.members.iter().all(|m| cohort_set.contains(m.as_str()));
         if all_closing {
             let to_hide = state.claim_hide(&group.members);
-            let windows: Vec<_> = to_hide.into_iter().filter_map(|l| app.workbench_window(&l)).collect();
+            let windows: Vec<_> = to_hide.into_iter().filter_map(|l| app.get_webview_window(&l)).collect();
             windows::hide_windows(windows);
         } else {
             let survivor = keep_label
@@ -452,21 +536,21 @@ fn finish_cohort_visuals(
             if cohort_set.contains(group.selected.as_str())
                 && let Some(survivor) = survivor
                 && !state.claim_hide(cohort).is_empty()
-                && let Some(window) = app.workbench_window(&survivor)
+                && let Some(window) = app.get_webview_window(&survivor)
             {
                 windows::focus(&window);
             }
         }
     } else {
         let to_hide = state.claim_hide(cohort);
-        let windows: Vec<_> = to_hide.into_iter().filter_map(|l| app.workbench_window(&l)).collect();
+        let windows: Vec<_> = to_hide.into_iter().filter_map(|l| app.get_webview_window(&l)).collect();
         windows::hide_windows(windows);
     }
 }
 
 /// Window labels in creation order: `main`, then `project-1`, `project-2`, ….
 fn labels_in_order(app: &AppHandle) -> Vec<String> {
-    let mut labels: Vec<String> = app.workbench_windows().into_keys().collect();
+    let mut labels: Vec<String> = app.webview_windows().into_keys().collect();
     labels.sort_by_key(|l| (l != "main", l.rsplit('-').next().and_then(|n| n.parse::<u32>().ok()), l.clone()));
     labels
 }

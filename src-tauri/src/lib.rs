@@ -7,7 +7,8 @@
 #![recursion_limit = "512"]
 
 mod application_focus;
-mod browser_picker;
+#[cfg(target_os = "macos")]
+mod background_tab;
 mod cli;
 mod commands;
 #[cfg(debug_assertions)]
@@ -48,8 +49,6 @@ mod windows_error_mode;
 mod windows_webview_keys;
 #[cfg(windows)]
 mod windows_webview_recovery;
-
-use crate::windows::WorkbenchWindows;
 
 use parking_lot::Mutex;
 use state::AppState;
@@ -188,10 +187,6 @@ pub fn run() {
     });
     app.invoke_handler(move |request| {
         let webview = request.message.webview_ref();
-        if browser_picker::is_guest(webview.label()) {
-            request.resolver.reject("Browser pages cannot invoke IDE commands");
-            return true;
-        }
         if let Some(state) = webview.try_state::<AppState>() {
             let label = AppState::owner_window(webview.label());
             let command = request.message.command();
@@ -305,7 +300,6 @@ pub fn run() {
             window_groups::frame_changed(window.app_handle(), window.label());
         }
         tauri::WindowEvent::Destroyed => {
-            browser_picker::forget(window.label());
             // Also release a view that failed during startup, before the parent could watch it.
             if let Some(state) = window.try_state::<AppState>()
                 && let Ok(project) = state.host.project(window.label())
@@ -316,6 +310,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 page_swipe::forget(window.label());
+                macos::forget_background(window.label());
                 titlebar::forget(window);
             }
             if windows::auxiliary_parent(window.label()).is_none() {
@@ -327,8 +322,13 @@ pub fn run() {
                         let settings = ide_host::ops::project::settings_get(&state.host, window.label());
                         w.keep_alive.store(settings.general.close_without_welcome, std::sync::atomic::Ordering::SeqCst);
                     }
+                    let reason = match window.try_state::<WindowsState>() {
+                        Some(w) if w.restart_requested() => ide_agent::AgentShutdownReason::Restart,
+                        Some(w) if w.quitting() => ide_agent::AgentShutdownReason::Quit,
+                        _ => ide_agent::AgentShutdownReason::WindowClose,
+                    };
                     state.updates.forget_window(window.label());
-                    state.close_project(window.label());
+                    state.close_project_with(window.label(), reason);
                     state.plugins.forget_client(window.label());
                 }
             }
@@ -373,15 +373,21 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event {
             #[cfg(target_os = "macos")]
             windows::flush_auxiliary_geometry(app);
+            let restart = app.try_state::<WindowsState>().is_some_and(|w| w.restart_requested());
             if let Some(state) = app.try_state::<AppState>() {
+                let reason = if restart {
+                    ide_agent::AgentShutdownReason::Restart
+                } else {
+                    ide_agent::AgentShutdownReason::Quit
+                };
                 ide_db::stop_external_tunnels_on_exit();
                 state.host.stop_processes_on_exit();
                 state.host.mcp.stop(&state.host);
                 state.host.clear_workspace_edit_history_on_exit();
-                state.host.shutdown_notebooks_on_exit();
+                state.host.shutdown_notebooks_on_exit_with(reason);
             }
             // Cleanup must finish before update/restart replaces this process.
-            if app.try_state::<WindowsState>().is_some_and(|w| w.restart_requested()) {
+            if restart {
                 #[cfg(target_os = "macos")]
                 relaunch::restart(&app.env());
                 #[cfg(not(target_os = "macos"))]
@@ -402,7 +408,10 @@ fn window_state_flags() -> tauri_plugin_window_state::StateFlags {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED | StateFlags::FULLSCREEN
+        // No FULLSCREEN on macOS: state is kept per window label, and `project-N` labels are reused
+        // by other projects, so a stale flag put later windows into full screen, each claiming a
+        // Space, some while still hidden and blank. A full-screen window comes back maximized.
+        StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
     }
 }
 
@@ -435,7 +444,7 @@ pub(crate) fn dispatch_menu_action(app: &tauri::AppHandle, id: &str) {
             let label = match windows::menu_destination(w.label(), &route.action) {
                 windows::MenuDestination::Own => w.label(),
                 windows::MenuDestination::Parent { label, raise } => {
-                    if raise && let Some(parent) = app.workbench_window(label) {
+                    if raise && let Some(parent) = app.get_webview_window(label) {
                         windows::focus(&parent);
                         return_to = Some(w.label());
                     }

@@ -21,6 +21,8 @@ import { whenSynced, type EditorDocContext } from "@/editor/api";
 import { structure } from "@/editor/structure";
 import { docOf, incompleteNote, isUnavailable, lspRequest } from "@/editor/lsp/lsp";
 import { currentReferences } from "@/editor/lsp/currentReferences";
+import { dedupeLocations } from "@/editor/lsp/navigation";
+import { overriddenMethods, overriddenReferences } from "@/editor/lsp/overriddenReferences";
 import { comparePos, offsetToPos, rangeContains, rangeToOffsets } from "@/editor/lsp/positions";
 import { showHint } from "@/editor/lsp/hint";
 import { confirmChecked } from "@/workbench/messages";
@@ -250,7 +252,10 @@ async function resolveTarget(view: EditorView, ctx: EditorDocContext): Promise<R
   };
 }
 
-/** LSP references to the target, its own declaration excluded. */
+/**
+ * LSP references to the target, its own declaration excluded. A Python method's usages include the
+ * calls through the bases it overrides: deleting it sends them to the base's method, which may be abstract.
+ */
 async function findUsages(ctx: EditorDocContext, target: SafeDeleteTarget, wanted: () => boolean): Promise<Location[]> {
   const outside = (path: string, range: Range) =>
     path !== ctx.path ||
@@ -258,11 +263,24 @@ async function findUsages(ctx: EditorDocContext, target: SafeDeleteTarget, wante
     comparePos(range.start, target.range.end) > 0;
   if (target.local)
     return target.local.references.filter((r) => outside(ctx.path, r)).map((range) => ({ path: ctx.path, range }));
-  const answer = await currentReferences(
-    () =>
-      lspRequest(() => commands.lspReferences(nextRequestId(), ctx.doc, target.at, false, true, false, new Channel())),
-    wanted,
-  );
+  const answer = await currentReferences(async () => {
+    const request = nextRequestId();
+    const references = (doc: number, at: Pos) =>
+      lspRequest(() => commands.lspReferences(request, doc, at, false, true, false, new Channel()));
+    const overridden = overriddenMethods(ctx.path, ctx.doc, target.at);
+    const own = await references(ctx.doc, target.at);
+    const inherited = await overriddenReferences(await overridden, references);
+    // Unsearched calls would let the deletion through unasked, as a failed search of its own would.
+    if (inherited.some((r) => r.incomplete === "serverFailed"))
+      throw new Error("The language server could not search the calls through the base method");
+    if (!inherited.length) return own;
+    return {
+      ...own,
+      locations: dedupeLocations([own, ...inherited].flatMap((r) => r.locations)),
+      incomplete: [own, ...inherited].find((r) => r.incomplete)?.incomplete ?? null,
+      stale: [own, ...inherited].some((r) => r.stale) || undefined,
+    };
+  }, wanted);
   if (answer.incomplete) throw new Error(incompleteNote(answer.incomplete, target.name));
   return answer.locations.filter((l) => outside(l.path, l.range));
 }

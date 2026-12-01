@@ -2,7 +2,7 @@
 //! types and the implementation of every import. Capabilities are checked
 //! here; a missing one returns `error::denied` (the plugin can degrade).
 
-use crate::runtime::{MAX_TITLE, StoreData, clip};
+use crate::runtime::{MAX_TITLE, SettingsTarget, StoreData, clip};
 use crate::sandbox;
 use crate::types::{
     EditorContext, EventKind, HostError, HttpRequest, NotificationLevel, PickItem, ProcessChunk, ProcessCommand,
@@ -27,6 +27,7 @@ pub(crate) mod bindings {
             "openidea:plugin/process.child": super::ChildRes,
             "openidea:plugin/ipc.connection": super::ConnectionRes,
             "openidea:plugin/net.websocket": super::WebSocketRes,
+            "openidea:plugin/net.response-stream": super::ResponseStreamRes,
             "openidea:plugin/auth.loopback": super::LoopbackRes,
         },
     });
@@ -237,9 +238,10 @@ use bindings::openidea::plugin::{
     settings, storage, tasks, types as wit, ui, vcs, views, workspace,
 };
 
-/// A project handle: its root.
+/// A project handle: its root and generation when borrowed.
 pub struct ProjectRes {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) generation: u64,
 }
 
 /// A program a plugin started behind a handle (`process.start`); dropping the
@@ -259,6 +261,21 @@ pub struct WebSocketRes {
 impl Drop for WebSocketRes {
     fn drop(&mut self) {
         self.host.websocket_close(self.id);
+    }
+}
+
+/// A response body still arriving, owned by this plugin instance. Releasing
+/// the component resource closes the connection.
+pub struct ResponseStreamRes {
+    id: u64,
+    status: u16,
+    headers: Vec<(String, String)>,
+    host: std::sync::Arc<dyn crate::HostApi>,
+}
+
+impl Drop for ResponseStreamRes {
+    fn drop(&mut self) {
+        self.host.http_stream_close(self.id);
     }
 }
 
@@ -896,7 +913,23 @@ impl workspace::Host for StoreData {
     }
 
     fn project_of(&mut self, path: String) -> wasmtime::Result<Option<Resource<ProjectRes>>> {
-        self.host.project_of(Path::new(&path)).map(|root| self.push(ProjectRes { root })).transpose()
+        self.host
+            .project_of(Path::new(&path))
+            .map(|root| {
+                let generation = self.host.project_generation(&root).unwrap_or(0);
+                self.push(ProjectRes { root, generation })
+            })
+            .transpose()
+    }
+
+    fn invoking_project(&mut self) -> wasmtime::Result<Option<Resource<ProjectRes>>> {
+        // Only a project that is still open: a closed window's root is no project any more.
+        let root = self.invocation.workspace_root.clone().filter(|root| self.host.projects().contains(root));
+        root.map(|root| {
+            let generation = self.host.project_generation(&root).unwrap_or(0);
+            self.push(ProjectRes { root, generation })
+        })
+        .transpose()
     }
 
     fn projects(&mut self) -> Fallible<Vec<Resource<ProjectRes>>> {
@@ -905,7 +938,8 @@ impl workspace::Host for StoreData {
         }
         let mut out = Vec::new();
         for root in self.host.projects() {
-            out.push(self.push(ProjectRes { root })?);
+            let generation = self.host.project_generation(&root).unwrap_or(0);
+            out.push(self.push(ProjectRes { root, generation })?);
         }
         Ok(Ok(out))
     }
@@ -1092,6 +1126,17 @@ impl workspace::HostProject for StoreData {
         Ok(self.host.write_text_file(&real, &text).map_err(to_wit))
     }
 
+    fn generation(&mut self, this: Resource<ProjectRes>) -> Fallible<u64> {
+        if let Err(e) = self.require(Capability::ProjectRead) {
+            return Ok(Err(e));
+        }
+        if let Err(e) = self.host.require_api("project.generation", 18) {
+            return Ok(Err(to_wit(e)));
+        }
+        let root = self.table.get(&this)?.root.clone();
+        Ok(self.host.project_generation(&root).map_err(to_wit))
+    }
+
     fn drop(&mut self, rep: Resource<ProjectRes>) -> wasmtime::Result<()> {
         self.table.delete(rep)?;
         Ok(())
@@ -1166,14 +1211,10 @@ impl editor::Host for StoreData {
             .map_err(to_wit))
     }
     fn open(&mut self, path: String, selection: Option<wit::Range>) -> Fallible<()> {
-        if let Err(e) = self.require_window() {
-            return Ok(Err(e));
-        }
-        let real = match self.openable_path(&path) {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(e)),
-        };
-        Ok(self.host.editor_open(self.client().unwrap(), &real, selection.map(core_range)).map_err(to_wit))
+        self.open_editor(path, selection, false)
+    }
+    fn open_as_text(&mut self, path: String, selection: Option<wit::Range>) -> Fallible<()> {
+        self.open_editor(path, selection, true)
     }
 }
 
@@ -1182,6 +1223,16 @@ fn core_range(r: wit::Range) -> ide_core::Range {
 }
 
 impl StoreData {
+    fn open_editor(&mut self, path: String, selection: Option<wit::Range>, as_text: bool) -> Fallible<()> {
+        if let Err(e) = self.require_window() {
+            return Ok(Err(e));
+        }
+        let real = match self.openable_path(&path) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(self.host.editor_open(self.client().unwrap(), &real, selection.map(core_range), as_text).map_err(to_wit))
+    }
     /// A `project` resource's path: inside the resource's root, or — for a
     /// project window group — inside any of its member roots (as the editor and
     /// LSP resolve them). When no root accepts the path, the resource root's own
@@ -1320,7 +1371,10 @@ impl invocation::Host for StoreData {}
 impl invocation::HostInvocation for StoreData {
     fn project(&mut self, _this: Resource<InvocationRes>) -> wasmtime::Result<Option<Resource<ProjectRes>>> {
         match self.invocation.workspace_root.clone() {
-            Some(root) => Ok(Some(self.push(ProjectRes { root })?)),
+            Some(root) => {
+                let generation = self.host.project_generation(&root).unwrap_or(0);
+                Ok(Some(self.push(ProjectRes { root, generation })?))
+            }
             None => Ok(None),
         }
     }
@@ -1592,6 +1646,11 @@ impl events::Host for StoreData {
         {
             return Ok(Err(to_wit(e)));
         }
+        if kind == EventKind::ProjectClosed
+            && let Err(e) = self.host.require_api(kind.name(), 18)
+        {
+            return Ok(Err(to_wit(e)));
+        }
         if kind == EventKind::DocumentChanged {
             return Ok(Err(wit::Error::Invalid(
                 "document-changed is delivered only for paths named with subscribe-paths".into(),
@@ -1621,11 +1680,72 @@ impl events::Host for StoreData {
         Ok(self.host.subscribe_paths(&kind, globs).map_err(to_wit))
     }
 
+    fn subscribe_paths_with_options(
+        &mut self,
+        kind: String,
+        options: bindings::openidea::plugin::events::SubscriptionOptions,
+    ) -> Fallible<()> {
+        if let Err(e) = self.require(Capability::Events) {
+            return Ok(Err(e));
+        }
+        if let Err(e) = self.host.require_api("subscribe-paths-with-options", 18) {
+            return Ok(Err(to_wit(e)));
+        }
+        if kind == EventKind::DocumentChanged.name() {
+            if let Err(e) = self.host.require_api(&kind, 6) {
+                return Ok(Err(to_wit(e)));
+            }
+            if let Err(e) = self.require(Capability::ProjectRead).and_then(|_| self.require(Capability::EditorRead)) {
+                return Ok(Err(e));
+            }
+        }
+        Ok(self.host.subscribe_paths_with_options(&kind, options.globs, options.debounce_ms).map_err(to_wit))
+    }
+
     fn unsubscribe(&mut self, kind: String) -> wasmtime::Result<()> {
         self.host.unsubscribe(&kind);
         Ok(())
     }
+
+    fn watch_paths(&mut self, paths: Vec<String>) -> Fallible<()> {
+        if let Err(e) = self.require(Capability::Events) {
+            return Ok(Err(e));
+        }
+        if let Err(e) = self.host.require_api("watch-paths", 18) {
+            return Ok(Err(to_wit(e)));
+        }
+        let project = self.invocation.workspace_root.clone().filter(|root| self.host.projects().contains(root));
+        let (Some(client), Some(project)) = (self.client().map(str::to_owned), project) else {
+            return Ok(Err(wit::Error::Invalid("watch-paths needs a call that serves a window's project".into())));
+        };
+        if paths.len() > MAX_WATCHED_PATHS {
+            return Ok(Err(wit::Error::Invalid(format!("at most {MAX_WATCHED_PATHS} watched paths"))));
+        }
+        let real_project = dunce::canonicalize(&project).unwrap_or_else(|_| project.clone());
+        let mut resolved = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let real = match self.granted_file(path) {
+                Ok(real) => real,
+                Err(e) => return Ok(Err(e)),
+            };
+            if real.starts_with(&real_project) {
+                return Ok(Err(wit::Error::Invalid(format!(
+                    "{path} is inside the project: subscribe to files-changed for it"
+                ))));
+            }
+            if !resolved.contains(&real) {
+                resolved.push(real);
+            }
+        }
+        if !resolved.is_empty() {
+            self.host.subscribe(EventKind::WatchedFilesChanged);
+        }
+        Ok(self.host.watch_paths(&client, &project, resolved).map_err(to_wit))
+    }
 }
+
+/// The most paths one plugin watches outside one project (`events.watch-paths`).
+const MAX_WATCHED_PATHS: usize = 32;
 
 impl tasks::Host for StoreData {
     fn begin(&mut self, title: String, cancellable: bool) -> wasmtime::Result<Resource<TaskRes>> {
@@ -1768,12 +1888,11 @@ impl diagnostics::Host for StoreData {
     }
 }
 
-impl net::Host for StoreData {
-    fn fetch(&mut self, req: net::Request) -> Fallible<net::Response> {
-        let capability = match net_capability(&req.url) {
-            Ok(h) => h,
-            Err(e) => return Ok(Err(wit::Error::Invalid(e))),
-        };
+impl StoreData {
+    /// The host request for `req` once its grants (asking under `net:ask`),
+    /// secrets and body size are checked: shared by `fetch` and `fetch-stream`.
+    fn net_request(&mut self, req: net::Request) -> Result<HttpRequest, wit::Error> {
+        let capability = net_capability(&req.url).map_err(wit::Error::Invalid)?;
         let mut grants = self.granted.clone();
         if let Err(e) = self.require(capability.clone()) {
             // `net:ask`: an HTTPS (or loopback) host the manifest does not list
@@ -1782,35 +1901,38 @@ impl net::Host for StoreData {
             let askable =
                 matches!(&capability, Capability::Net(_)) && self.granted.iter().any(|g| g.covers(&Capability::NetAsk));
             let allowed = match &capability {
-                Capability::Net(host) if askable => match self.ask_net(host) {
-                    Ok(Some(_)) => true,
-                    Ok(None) => false,
-                    // A cancelled or failed question is not a refusal.
-                    Err(e) => return Ok(Err(e)),
-                },
+                // A cancelled or failed question is not a refusal.
+                Capability::Net(host) if askable => self.ask_net(host)?.is_some(),
                 _ => false,
             };
             if !allowed {
-                return Ok(Err(e));
+                return Err(e);
             }
             grants.push(capability.clone());
         }
-        if req.headers.iter().any(|h| h.value.contains("{{secret:"))
-            && let Err(e) = self.require(Capability::Secrets)
-        {
-            return Ok(Err(e));
+        if req.headers.iter().any(|h| h.value.contains("{{secret:")) {
+            self.require(Capability::Secrets)?;
         }
         if req.body.as_ref().is_some_and(|b| b.len() > MAX_REQUEST_BODY) {
-            return Ok(Err(wit::Error::Invalid("request body larger than 8 MiB".into())));
+            return Err(wit::Error::Invalid("request body larger than 8 MiB".into()));
         }
         let wanted = Duration::from_millis(u64::from(req.timeout_ms.unwrap_or(30_000)));
-        let request = HttpRequest {
+        Ok(HttpRequest {
             method: req.method,
             url: req.url,
             headers: req.headers.into_iter().map(|h| (h.name, h.value)).collect(),
             body: req.body,
             timeout: wanted.min(self.io_timeout()),
             grants,
+        })
+    }
+}
+
+impl net::Host for StoreData {
+    fn fetch(&mut self, req: net::Request) -> Fallible<net::Response> {
+        let request = match self.net_request(req) {
+            Ok(request) => request,
+            Err(e) => return Ok(Err(e)),
         };
         let token = self.cancel.token();
         let outcome = self.host.fetch(request, &token);
@@ -1824,6 +1946,28 @@ impl net::Host for StoreData {
                 body: r.body,
             })
             .map_err(to_wit))
+    }
+
+    fn fetch_stream(&mut self, req: net::Request) -> Fallible<Resource<ResponseStreamRes>> {
+        let request = match self.net_request(req) {
+            Ok(request) => request,
+            Err(e) => return Ok(Err(e)),
+        };
+        let token = self.cancel.token();
+        match self.host.fetch_stream(request, &token) {
+            Ok(head) => self
+                .push(ResponseStreamRes {
+                    id: head.id,
+                    status: head.status,
+                    headers: head.headers,
+                    host: self.host.clone(),
+                })
+                .map(Ok),
+            Err(e) => {
+                self.grant_io_error_grace();
+                Ok(Err(to_wit(e)))
+            }
+        }
     }
 
     fn websocket_connect(
@@ -1886,6 +2030,43 @@ impl net::HostWebsocket for StoreData {
     }
 
     fn drop(&mut self, this: Resource<WebSocketRes>) -> wasmtime::Result<()> {
+        self.table.delete(this)?;
+        Ok(())
+    }
+}
+
+impl net::HostResponseStream for StoreData {
+    fn status(&mut self, this: Resource<ResponseStreamRes>) -> wasmtime::Result<u16> {
+        Ok(self.table.get(&this)?.status)
+    }
+
+    fn headers(&mut self, this: Resource<ResponseStreamRes>) -> wasmtime::Result<Vec<net::Header>> {
+        let stream = self.table.get(&this)?;
+        Ok(stream
+            .headers
+            .iter()
+            .map(|(name, value)| net::Header { name: name.clone(), value: value.clone() })
+            .collect())
+    }
+
+    fn read(&mut self, this: Resource<ResponseStreamRes>, max_bytes: u32, timeout_ms: u32) -> Fallible<net::BodyChunk> {
+        let id = self.table.get(&this)?.id;
+        let timeout = Duration::from_millis(u64::from(timeout_ms)).min(self.io_timeout());
+        let max = (max_bytes as usize).min(1 << 20);
+        let outcome = self.host.http_stream_read(id, max, timeout, &self.cancel.token());
+        if outcome.is_err() {
+            self.grant_io_error_grace();
+        }
+        Ok(outcome.map(|(bytes, done)| net::BodyChunk { bytes, done }).map_err(to_wit))
+    }
+
+    fn close(&mut self, this: Resource<ResponseStreamRes>) -> wasmtime::Result<()> {
+        let id = self.table.get(&this)?.id;
+        self.host.http_stream_close(id);
+        Ok(())
+    }
+
+    fn drop(&mut self, this: Resource<ResponseStreamRes>) -> wasmtime::Result<()> {
         self.table.delete(this)?;
         Ok(())
     }
@@ -2095,8 +2276,14 @@ impl process::HostChild for StoreData {
     }
 }
 
-impl views::Host for StoreData {
-    fn open_terminal_session(&mut self, key: String, title: String, cmd: process::Command) -> Fallible<String> {
+impl StoreData {
+    fn open_keyed_terminal(
+        &mut self,
+        key: String,
+        title: String,
+        cmd: process::Command,
+        cwd: Option<String>,
+    ) -> Fallible<String> {
         if let Err(e) = self.require_window() {
             return Ok(Err(e));
         }
@@ -2111,10 +2298,29 @@ impl views::Host for StoreData {
                 key,
                 title,
                 cmd,
+                cwd,
                 &self.cancel.token(),
                 self.remaining(),
             )
             .map_err(to_wit))
+    }
+}
+
+impl views::Host for StoreData {
+    fn open_terminal_session(&mut self, key: String, title: String, cmd: process::Command) -> Fallible<String> {
+        self.open_keyed_terminal(key, title, cmd, None)
+    }
+    fn open_terminal_session_in(
+        &mut self,
+        key: String,
+        title: String,
+        cmd: process::Command,
+        cwd: String,
+    ) -> Fallible<String> {
+        if let Err(e) = self.host.require_api("views.open-terminal-session-in", 18) {
+            return Ok(Err(to_wit(e)));
+        }
+        self.open_keyed_terminal(key, title, cmd, Some(cwd))
     }
     fn write_terminal(&mut self, key: String, text: String) -> Fallible<()> {
         if let Err(e) = self.require_window() {
@@ -2253,6 +2459,24 @@ impl settings::Host for StoreData {
     fn get(&mut self, key: String) -> wasmtime::Result<Option<String>> {
         let root = if self.invocation.global_settings { None } else { self.invocation.workspace_root.clone() };
         Ok(self.host.setting(root.as_deref(), &clip(key, 128)))
+    }
+
+    fn open(&mut self, page: Option<String>) -> Fallible<()> {
+        self.open_settings(SettingsTarget::Page(page.map(|p| clip(p, 128))))
+    }
+
+    fn open_permissions(&mut self) -> Fallible<()> {
+        self.open_settings(SettingsTarget::Permissions)
+    }
+}
+
+impl StoreData {
+    fn open_settings(&mut self, target: SettingsTarget) -> Fallible<()> {
+        if let Err(e) = self.require_interactive() {
+            return Ok(Err(e));
+        }
+        let client = self.invocation.client.clone();
+        Ok(self.host.open_settings(client.as_deref(), target).map_err(to_wit))
     }
 }
 
@@ -2558,8 +2782,12 @@ impl StoreData {
         if let Err(e) = self.require(Capability::Process(target.program.clone())) {
             return Ok(Err(e));
         }
-        let root = self.table.get(&project)?.root.clone();
-        Ok(self.host.register_run_target(&root, target).map_err(to_wit))
+        let res = self.table.get(&project)?;
+        let root = res.root.clone();
+        // Components built for API 1.18 or later have a registration from an outdated
+        // handle refused; older ones keep registering whatever the generation.
+        let generation = self.host.require_api("project.generation", 18).is_ok().then_some(res.generation);
+        Ok(self.host.register_run_target(&root, target, generation).map_err(to_wit))
     }
 }
 
@@ -2625,19 +2853,40 @@ impl bindings::openidea::plugin::run_targets::Host for StoreData {
 
 impl bindings::openidea::plugin::run::Host for StoreData {
     fn start(&mut self, config: String, args: Vec<String>, debug: bool) -> Fallible<String> {
+        self.start_with_options(
+            config,
+            args,
+            bindings::openidea::plugin::run::StartOptions { debug, output_mode: None },
+        )
+    }
+
+    fn start_with_options(
+        &mut self,
+        config: String,
+        args: Vec<String>,
+        options: bindings::openidea::plugin::run::StartOptions,
+    ) -> Fallible<String> {
+        use bindings::openidea::plugin::run::OutputMode as WitOutputMode;
         if let Err(e) = self.require_window() {
             return Ok(Err(e));
         }
         if args.len() > MAX_ARGS || args.iter().any(|a| a.len() > MAX_ARG_BYTES || a.contains('\0')) {
             return Ok(Err(wit::Error::Invalid("invalid run arguments".into())));
         }
+        let options = crate::PluginRunStartOptions {
+            debug: options.debug,
+            output_mode: options.output_mode.map(|m| match m {
+                WitOutputMode::Pipes => crate::PluginOutputMode::Pipes,
+                WitOutputMode::Pty => crate::PluginOutputMode::Pty,
+            }),
+        };
         Ok(self
             .host
             .start_run(
                 self.invocation.client.as_deref().unwrap(),
                 &config,
                 args,
-                debug,
+                options,
                 &self.cancel.token(),
                 self.remaining(),
             )
@@ -2650,6 +2899,14 @@ pub(crate) mod run_configurations_bindings {
 pub(crate) mod launch_configurations_bindings {
     wasmtime::component::bindgen!({ world: "launch-configurations-provider", path: "../../wit",
         with: { "openidea:plugin/types": super::bindings::openidea::plugin::types },
+    });
+}
+pub(crate) mod execution_configurations_bindings {
+    wasmtime::component::bindgen!({ world: "execution-configurations-provider", path: "../../wit",
+        with: {
+            "openidea:plugin/types": super::bindings::openidea::plugin::types,
+            "openidea:plugin/run": super::bindings::openidea::plugin::run,
+        },
     });
 }
 pub(crate) mod test_results_bindings {
@@ -3165,6 +3422,19 @@ impl bindings::openidea::plugin::mcp::Host for StoreData {
     }
 }
 
+impl bindings::openidea::plugin::agents::Host for StoreData {
+    fn fork_session(&mut self, agent: String, session_id: String, cwd: String) -> Fallible<String> {
+        if let Err(e) = self.require(Capability::Agents) {
+            return Ok(Err(e));
+        }
+        if let Err(e) = self.require_window() {
+            return Ok(Err(e));
+        }
+        let client = self.invocation.client.clone().unwrap_or_default();
+        Ok(self.host.fork_agent_session(&client, &agent, &session_id, Path::new(&cwd)).map_err(to_wit))
+    }
+}
+
 pub(crate) mod mcp_bindings {
     wasmtime::component::bindgen!({ world: "mcp-tools", path: "../../wit",
         with: {
@@ -3175,6 +3445,16 @@ pub(crate) mod mcp_bindings {
 }
 
 /// Optional API 1.5 run-target launch validation.
+/// The optional `run-anything-provider` export (API 1.18), bound on its own when present.
+pub(crate) mod run_anything_bindings {
+    wasmtime::component::bindgen!({ world: "run-anything-exports", path: "../../wit" });
+}
+
+/// The optional `run-configuration-completion` export (API 1.18), bound on its own when present.
+pub(crate) mod run_config_completion_bindings {
+    wasmtime::component::bindgen!({ world: "run-configuration-completion-exports", path: "../../wit" });
+}
+
 pub(crate) mod run_target_validation_bindings {
     wasmtime::component::bindgen!({ world: "run-target-validator", path: "../../wit" });
 }

@@ -273,6 +273,19 @@ describe("DocumentManager + slots", () => {
     expect(backend.docs.get(model.doc)?.text).toBe(">hello world\n");
   });
 
+  it("clears the modified mark when an edit returns the buffer to the saved text", async () => {
+    const { manager, frame } = setup({ "/p/a.txt": "hello\n" });
+    const model = await manager.acquire("/p/a.txt");
+    const slot = new EditorSlot(model, "t1", host);
+    slot.dispatchLocal({ changes: { from: 0, insert: "x" } });
+    await frame();
+    expect(model.getMeta().dirty).toBe(true);
+    slot.dispatchLocal({ changes: { from: 0, to: 1 }, userEvent: "undo" });
+    expect(model.getMeta().dirty).toBe(true);
+    await frame();
+    expect(model.getMeta().dirty).toBe(false);
+  });
+
   it("applies backend patches to every slot, annotated as remote", async () => {
     const { backend, manager, frame } = setup({ "/p/a.txt": "abc" });
     const model = await manager.acquire("/p/a.txt");
@@ -507,6 +520,32 @@ describe("DocumentManager + slots", () => {
     },
   );
 
+  it("save cleanup keeps what a rollback put back", async () => {
+    const { backend, manager } = setup({ "/p/Posts.php": "<?php\n}\n", "/p/a.txt": "x\n" });
+    try {
+      const php = new EditorSlot(await manager.acquire("/p/Posts.php"), "t1", host);
+      // Reverting an added line break at the end: saving doesn't add it back.
+      php.dispatchLocal({ changes: { from: 7, to: 8 }, userEvent: "revert" });
+      await php.model.save("auto");
+      expect(backend.files.get("/p/Posts.php")).toBe("<?php\n}");
+      await php.model.save("explicit");
+      expect(backend.files.get("/p/Posts.php")).toBe("<?php\n}");
+      // The user's own edit at the end ensures it again.
+      php.dispatchLocal({ changes: { from: 7, insert: " " }, userEvent: "input.type" });
+      await php.model.save("auto");
+      expect(backend.files.get("/p/Posts.php")).toBe("<?php\n}\n");
+
+      // Trailing spaces a rollback restored aren't stripped as an edited line's.
+      const txt = new EditorSlot(await manager.acquire("/p/a.txt"), "t2", host);
+      txt.dispatchLocal({ changes: { from: 0, to: 1, insert: "y" }, userEvent: "input.type" });
+      txt.dispatchLocal({ changes: { from: 0, to: 1, insert: "x  " }, userEvent: "input.rollback" });
+      await txt.model.save("auto");
+      expect(backend.files.get("/p/a.txt")).toBe("x  \n");
+    } finally {
+      manager.stop();
+    }
+  });
+
   it("checks dirty state when each queued save starts", async () => {
     const { backend, manager } = setup({ "/p/query.sql": "SELECT 1" });
     const model = await manager.acquire("/p/query.sql");
@@ -583,6 +622,29 @@ describe("DocumentManager + slots", () => {
     model.setLanguage("html", null);
     expect(model.getMeta().uiMode).not.toBe("Angular Template");
     expect(slot.currentState().facet(languageFacet)?.name).not.toBe("angular");
+  });
+
+  it("follows the encoding and line ending a reload from disk changed", async () => {
+    const { backend, manager } = setup({ "/p/a.txt": "abc" });
+    let handler: Parameters<NonNullable<typeof backend.onEncoding>>[0] = () => {};
+    backend.onEncoding = (h) => {
+      handler = h;
+      return () => {};
+    };
+    manager.stop();
+    manager.start();
+    const model = await manager.acquire("/p/a.txt");
+    try {
+      handler({ doc: model.doc, encoding: "utf-16le", hasBom: true, lineEnding: "crLf" });
+      expect(useDocMeta.getState()["/p/a.txt"]).toMatchObject({
+        encoding: "utf-16le",
+        hasBom: true,
+        lineEnding: "crLf",
+      });
+    } finally {
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
   });
 
   it.each(["ts", "mts", "cts"])("loads Angular inline templates for .%s documents", async (ext) => {
@@ -773,6 +835,67 @@ describe("modified ranges", () => {
     ]);
     expect(warn).toHaveBeenCalledOnce();
     warn.mockRestore();
+  });
+});
+
+describe("save reliability", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("clears the touched ranges when a clean model is reused", async () => {
+    const { manager } = setup({ "/p/a.txt": "abc" });
+    const model = await manager.acquire("/p/a.txt");
+    model.modified.ranges = [[0, 2]];
+    expect(await manager.acquire("/p/a.txt")).toBe(model);
+    expect(model.modified.ranges).toEqual([]);
+    manager.stop();
+  });
+
+  it("keeps the ranges of a dirty model that is reopened", async () => {
+    const { manager } = setup({ "/p/a.txt": "abc" });
+    const model = await manager.acquire("/p/a.txt");
+    model.setMeta({ dirty: true });
+    model.modified.ranges = [[0, 2]];
+    await manager.acquire("/p/a.txt");
+    expect(model.modified.ranges).toEqual([[0, 2]]);
+    manager.stop();
+  });
+
+  it("keeps the document dirty when its touched ranges cannot be mapped", async () => {
+    const { manager } = setup({ "/p/a.txt": "abc" });
+    const model = await manager.acquire("/p/a.txt");
+    const slot = new EditorSlot(model, "t1", host);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(model.modified, "add").mockImplementation(() => {
+      throw new RangeError("stale range");
+    });
+    slot.dispatchLocal({ changes: { from: 0, insert: "x" }, userEvent: "input.type" });
+    expect(model.getMeta().dirty).toBe(true);
+    slot.dispose();
+    manager.stop();
+  });
+
+  it("writes the buffer when its dirty flag was lost but an edit is still pending", async () => {
+    const { backend, manager } = setup({ "/p/a.txt": "abc\n" });
+    const model = await manager.acquire("/p/a.txt");
+    const slot = new EditorSlot(model, "t1", host);
+    slot.dispatchLocal({ changes: { from: 4, insert: "d" }, userEvent: "input.type" });
+    model.setMeta({ dirty: false });
+    await model.save("explicit");
+    expect(backend.files.get("/p/a.txt")).toBe("abc\nd\n");
+    slot.dispose();
+    manager.stop();
+  });
+
+  it("routes backend dirty events to every model sharing a document", async () => {
+    const { backend, manager, frame } = setup({ "/p/a.txt": "abc" });
+    const model = await manager.acquire("/p/a.txt");
+    const twin = manager.adopt(await backend.open("/p/a.txt"));
+    const slot = new EditorSlot(model, "t1", host);
+    slot.dispatchLocal({ changes: { from: 3, insert: "d" }, userEvent: "input.type" });
+    await frame();
+    expect(twin.getMeta().dirty).toBe(true);
+    slot.dispose();
+    manager.stop();
   });
 });
 

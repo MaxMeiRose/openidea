@@ -324,6 +324,60 @@ it("attaches a module directory without a build file outside the project, after 
   expect(mocks.link).not.toHaveBeenCalled();
 });
 
+it("keeps Import Module from Existing Sources in a window with attached projects and attaches the directory", async () => {
+  const attached = vi.fn();
+  const off = registerAction({ id: "project.attachFolder", title: "Attach", run: ({ arg }) => attached(arg) });
+  act(() =>
+    useProject.setState({
+      project: { root: "/p", workspace: { version: 1, name: "p", projects: ["/p", "/code/web"] } } as ProjectInfo,
+    }),
+  );
+  setContext("workspaceOpen", true);
+  try {
+    expect(isActionEnabled(allActions().find((a) => a.id === "maven.importExternal")!)).toBe(true);
+    mocks.open.mockResolvedValue("/code/admin");
+    await act(async () => {
+      await executeAction("maven.importExternal");
+    });
+    expect(mocks.open).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: "/p" }));
+    expect(attached).toHaveBeenCalledWith("/code/admin");
+    expect(mocks.confirm).not.toHaveBeenCalled();
+    expect(mocks.set).not.toHaveBeenCalled();
+    expect(mocks.link).not.toHaveBeenCalled();
+
+    attached.mockClear();
+    mocks.open.mockResolvedValue("/code/web/src");
+    await act(async () => {
+      await executeAction("maven.importExternal");
+    });
+    expect(attached).not.toHaveBeenCalled();
+  } finally {
+    off();
+  }
+});
+
+it("doesn't offer to attach a folder where another root can't be attached (a remote window)", async () => {
+  const attached = vi.fn();
+  const off = registerAction({
+    id: "project.attachFolder",
+    title: "Attach",
+    when: "projectLocal",
+    run: ({ arg }) => attached(arg),
+  });
+  setContext("projectLocal", false);
+  mocks.open.mockResolvedValue("/code/B");
+  mocks.readDir.mockResolvedValue([fileEntry("/code/B", "Main.java")]);
+  await act(async () => {
+    await executeAction("maven.importExternal");
+  });
+  off();
+  expect(mocks.confirm).not.toHaveBeenCalled();
+  expect(attached).not.toHaveBeenCalled();
+  expect(mocks.notify).toHaveBeenCalledWith(
+    expect.objectContaining({ level: "warning", title: "Module was not imported", key: "module-import-no-attach" }),
+  );
+});
+
 it("says a module directory without a build file inside the project is already part of it", async () => {
   mocks.open.mockResolvedValue("/p/lib");
   mocks.readDir.mockResolvedValue([]);

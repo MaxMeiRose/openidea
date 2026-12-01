@@ -11,6 +11,7 @@ import type { HunkKind, LineHunk } from "@/bindings";
 import { call, commands, isTauri } from "@/platform/ipc";
 import {
   LaneMarker,
+  changeMarkerDisplay,
   gutterLaneMarkers,
   lineChanges,
   scrollbarMarks,
@@ -247,14 +248,20 @@ export async function updateStagedLines(target: GutterChangeTarget, operation: "
       if (index?.version !== version || view.state.doc !== working || !stagingAreaOn())
         throw new Error(tx("The displayed versions have changed. Refresh the diff and try again."));
       const text = working.toString();
+      const starts = lineStarts(text);
+      const indexStarts = lineStarts(index.text);
       const edits = hunks
         .map((hunk) => {
           const range = hunk.staging!;
-          return rollbackEdit(index.text, {
-            start: range.indexStart,
-            lines: range.indexLines,
-            oldText: operation === "stage" ? currentHunkText(text, hunk) : hunk.oldText,
-          });
+          return rollbackEdit(
+            index.text,
+            {
+              start: range.indexStart,
+              lines: range.indexLines,
+              oldText: operation === "stage" ? currentHunkText(text, hunk, starts) : hunk.oldText,
+            },
+            indexStarts,
+          );
         })
         .sort((a, b) => b.from - a.from);
       let next = index.text;
@@ -389,7 +396,13 @@ class HunkFetcher implements PluginValue {
   }
 }
 
-function scrollMarks(state: EditorState): ScrollbarMark[] {
+/** The lane markers, unless Settings › Editor › General › Gutter turns them off. */
+export function laneMarkers(state: EditorState): RangeSet<GutterMarker> {
+  return state.facet(changeMarkerDisplay).gutter ? visibleMarkers(state) : RangeSet.empty;
+}
+
+export function scrollMarks(state: EditorState): ScrollbarMark[] {
+  if (!state.facet(changeMarkerDisplay).scrollbar) return [];
   return editorHunks(state).map((h) => ({
     from: h.from,
     to: h.to > h.from ? h.to - 1 : h.from,
@@ -466,8 +479,8 @@ export function changeMarkers(ctx: EditorDocContext): Extension {
   const path = ctx.path;
   return [
     hunkField,
-    gutterLaneMarkers.compute([hunkField, foldState], visibleMarkers),
-    scrollbarMarks.compute([hunkField], scrollMarks),
+    gutterLaneMarkers.compute([hunkField, foldState, changeMarkerDisplay], laneMarkers),
+    scrollbarMarks.compute([hunkField, changeMarkerDisplay], scrollMarks),
     laneClicks(path),
     laneTheme,
     ViewPlugin.define((view) => new HunkFetcher(view, path)),

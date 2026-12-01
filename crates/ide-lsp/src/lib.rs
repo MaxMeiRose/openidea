@@ -37,6 +37,7 @@ mod pull;
 mod scope;
 mod server;
 mod source_actions;
+mod switch_source_header;
 mod tcp;
 mod text;
 mod ts_file_moves;
@@ -47,6 +48,7 @@ mod virtual_doc;
 mod vue_navigation;
 mod vue_refs;
 mod xml_catalog;
+mod xml_comment;
 
 pub use injections::{InjectedRange, InjectionProvider, MAX_INJECTED_DOCUMENT_BYTES};
 pub use inspect::{CheckedServer, DocumentCheck, FileInspection, InspectHost, InspectOptions};
@@ -56,7 +58,7 @@ pub use jdtls::stream_trace::JdtStreamTracer;
 pub use kotlin_lsp::{KotlinDebugServer, KotlinDebugUnavailable};
 pub use launch::{LaunchError, Launcher, ProcessLauncher};
 pub use message_requests::answer as answer_message_request;
-pub use notebook::{NotebookCell, NotebookCellDoc, cell_uri};
+pub use notebook::{NotebookCell, NotebookCellDoc, NotebookCellText, cell_uri};
 pub use plugin_requests::plugin_method_allowed;
 pub use scope::{CandidateFiles, CandidateFn, CandidateQuery, MAX_CANDIDATES};
 pub use uri::{path_to_uri_string, uri_target, uri_to_path};
@@ -325,6 +327,25 @@ fn goto_is_empty(r: &Option<lsp::GotoDefinitionResponse>) -> bool {
     }
 }
 
+/// Whether the caret is on the method name of a Java method reference (`Type::method`).
+/// A method reference can name a functional interface's method through JDT's selection-based
+/// definition when the referenced method is inherited, so ask the AST binding command instead.
+fn java_method_reference_at(text: &DocText, pos: Pos) -> bool {
+    let line = text.line(pos.line as usize);
+    let mut utf16 = 0u32;
+    let mut at = line.len();
+    for (i, c) in line.char_indices() {
+        if utf16 >= pos.col {
+            at = i;
+            break;
+        }
+        utf16 += c.len_utf16() as u32;
+    }
+    let before = line[..at].trim_end();
+    let Some(colon) = before.rfind("::") else { return false };
+    before[colon + 2..].trim_start().chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
 fn rpc_err(server: &str, method: &str, e: RpcError) -> IdeError {
     match e {
         RpcError::Cancelled => IdeError::cancelled(),
@@ -352,6 +373,9 @@ fn user_did_open(server: &Server, run: &Running, path: &Path, uri: &lsp::Uri, pa
 /// No target for `feature`: names the running servers that lack it, so the UI can
 /// tell "the server can't do this" from "no server is running" (the UI's
 /// `unavailableText` matches the "… doesn't support …" wording).
+/// vscode-css-language-server, which lists a selector's own rule among its references.
+const CSS_SERVER: &str = "vscode-css-language-server";
+
 fn unsupported(servers: &[Arc<Server>], feature: &str) -> IdeError {
     let running: Vec<&str> = servers.iter().filter(|s| s.running().is_some()).map(|s| s.name.as_str()).collect();
     if running.is_empty() {
@@ -1574,10 +1598,20 @@ impl LspManager {
         cancel: Option<&CancellationToken>,
         timeout: Duration,
     ) -> IdeResult<R> {
-        let params = serde_json::to_value(params).map_err(|e| IdeError::internal(e.to_string()))?;
+        let mut params = serde_json::to_value(params).map_err(|e| IdeError::internal(e.to_string()))?;
+        // ImplementationParams accepts an optional client work-done token. Servers
+        // may report on it even when implementationProvider is advertised as `true`.
+        let progress = (method == "textDocument/implementation")
+            .then(|| t.server.track_request_progress(t.run.generation, self.sink(), cancel));
+        let cancel = if let Some(progress) = &progress {
+            params["workDoneToken"] = json!(progress.wire_token());
+            Some(progress.cancel.clone())
+        } else {
+            cancel.cloned()
+        };
         let stamp = self.injected_request_stamp(&params);
         let fut = async {
-            let mut value = t.run.peer.request::<Value, Value>(method, params, cancel.cloned()).await?;
+            let mut value = t.run.peer.request::<Value, Value>(method, params, cancel).await?;
             virtual_doc::normalize_uris(&mut value);
             serde_json::from_value(value).map_err(|e| RpcError::Protocol(format!("{method}: {e}")))
         };
@@ -1788,7 +1822,31 @@ impl LspManager {
         }
         let (method, cap, feature) = goto_method(kind);
         let (snap, targets) = self.doc_targets(doc, feature, |c| c.has(cap)).await?;
-        self.goto_in(&snap, &targets, method, pos, None, None).await
+        let result = self.goto_in(&snap, &targets, method, pos, None, None).await;
+        // JDT's selection-based definition can name the functional interface method for an
+        // inherited method reference. Ask the Java binding command when that is what came back,
+        // when the caret is on a method reference, or when the server found no target at all.
+        let method_reference = snap.language.as_str() == "java" && java_method_reference_at(&snap.text, pos);
+        if kind == GotoKind::Definition
+            && snap.language.as_str() == "java"
+            && (method_reference
+                || result.as_ref().is_ok_and(|locs| {
+                    locs.is_empty()
+                        || locs.iter().any(|l| {
+                            let path = l.path.to_string_lossy().replace('\\', "/");
+                            let uri = l.uri.as_deref().unwrap_or_default();
+                            path.contains("java/util/function")
+                                || path.contains("java.util.function")
+                                || uri.contains("java/util/function")
+                                || uri.contains("java.util.function")
+                        })
+                }))
+            && let Ok(found) = self.java_method_reference_definition(&snap.path, pos).await
+            && !found.is_empty()
+        {
+            return Ok(found);
+        }
+        result
     }
 
     /// Go to Implementation, with the implementations found first passed to `partial` while
@@ -2248,7 +2306,19 @@ impl LspManager {
                     // A library method has thousands of usages in the dependencies and the JDK,
                     // which take seconds to search: those in the sources (where scope widening
                     // searches again) are shown first, then the rest are searched once.
-                    let sources = self.widened(snap, t, pos, cancel, || query(true), files).await?;
+                    let shown = |first: &Vec<ClassifiedReference>| {
+                        if let Some(partial) = partial
+                            && !first.is_empty()
+                        {
+                            partial(References {
+                                locations: first.iter().map(|r| r.location.clone()).collect(),
+                                classified: first.clone(),
+                                incomplete: None,
+                                libraries_skipped: false,
+                            });
+                        }
+                    };
+                    let sources = self.widened(snap, t, pos, cancel, || query(true), files, shown).await?;
                     if let Some(e) = extension_error.lock().take() {
                         return Err(e);
                     }
@@ -2330,6 +2400,7 @@ impl LspManager {
                 }
             }
         }
+        let single = targets.len() == 1;
         let requests = targets.iter().map(|t| {
             let (snap, cancel) = (&snap, &cancel);
             async move {
@@ -2346,8 +2417,20 @@ impl LspManager {
                 };
                 let files =
                     |v: &Vec<Location>| v.iter().filter(|l| l.uri.is_none()).map(|l| l.path.to_path_buf()).collect();
+                // With one server, what it finds in its own scope is shown while the files beyond
+                // it are searched. The CSS server's answer still loses the rule's own selector.
+                let shown = |first: &Vec<Location>| {
+                    if let Some(partial) = partial
+                        && single
+                        && t.server.name != CSS_SERVER
+                        && !first.is_empty()
+                    {
+                        self.note_virtual(&t.server, first.iter().map(|l| l.uri.as_deref()));
+                        partial(References { locations: first.clone(), ..Default::default() });
+                    }
+                };
                 let result = if project_wide && !angular {
-                    self.widened(snap, t, pos, cancel, query, files).await
+                    self.widened(snap, t, pos, cancel, query, files, shown).await
                 } else {
                     query().await.map(|first| {
                         let empty = first.is_empty();
@@ -2358,9 +2441,13 @@ impl LspManager {
             }
         });
         // The Angular server lists the declaration even when not asked to: the one
-        // the definition at `pos` points to is taken out of its answer.
+        // the definition at `pos` points to is taken out of its answer. So does the CSS server
+        // with a selector's own rule (`.button`), always: where CSS Modules Kit defines the class
+        // name (`button`), vtsls lists the declaration itself when asked.
         let declarations = async {
-            if include_declaration || !targets.iter().any(|t| t.server.name == angular::SERVER) {
+            let listed =
+                |t: &Target| (t.server.name == angular::SERVER && !include_declaration) || t.server.name == CSS_SERVER;
+            if !targets.iter().any(listed) {
                 return Vec::new();
             }
             let defining = self.ready_targets(&snap.servers, |c| c.has("definitionProvider")).await;
@@ -2377,6 +2464,14 @@ impl LspManager {
                     let mut locs: Vec<Location> = w.first.into_iter().chain(w.second.into_iter().flatten()).collect();
                     if t.server.name == angular::SERVER {
                         locs.retain(|l| !declarations.contains(l));
+                    } else if t.server.name == CSS_SERVER {
+                        let overlaps = |a: &Location, b: &Location| {
+                            a.path == b.path
+                                && a.uri == b.uri
+                                && a.range.start <= b.range.end
+                                && b.range.start <= a.range.end
+                        };
+                        locs.retain(|l| !declarations.iter().any(|d| overlaps(d, l)));
                     }
                     self.note_virtual(&t.server, locs.iter().map(|l| l.uri.as_deref()));
                     self.note_arduino_sources(&t.server, &locs);
@@ -2752,6 +2847,79 @@ impl LspManager {
         Ok(ts_file_moves::file_references(&result))
     }
 
+    /// Runs vtsls' own `command` for `doc`. typescript-language-server, TypeScript 7 and the
+    /// Vue / Astro servers have none of these commands: they need vtsls.
+    async fn vtsls_command(
+        &self,
+        doc: DocId,
+        command: &str,
+        arguments: impl FnOnce(&DocSnap, &Target) -> Option<Value>,
+        cancel: Option<&CancellationToken>,
+    ) -> IdeResult<(Target, Value)> {
+        let snap = self.snapshot(doc)?;
+        let t = self
+            .ready_targets(&snap.servers, |c| c.commands().iter().any(|c| c == command))
+            .await
+            .into_iter()
+            .find(|t| t.server.name == "vtsls")
+            .ok_or_else(|| IdeError::unavailable("This needs the vtsls TypeScript language server"))?;
+        let arguments =
+            arguments(&snap, &t).ok_or_else(|| IdeError::invalid(format!("invalid `{command}` arguments")))?;
+        let params = json!({ "command": command, "arguments": arguments });
+        let result = self.call(&t, "workspace/executeCommand", params, cancel, LONG_TIMEOUT).await?;
+        Ok((t, result))
+    }
+
+    /// Go to Source Definition: the JavaScript implementation of what `pos` refers to, not its
+    /// `.d.ts` declaration (vtsls' `typescript.goToSourceDefinition`).
+    pub async fn source_definition(&self, doc: DocId, pos: Pos, cancel: CancellationToken) -> IdeResult<Vec<Location>> {
+        let (t, result) = self
+            .vtsls_command(
+                doc,
+                "typescript.goToSourceDefinition",
+                |snap, t| Some(json!([snap.uri, snap.position(t, pos)])),
+                Some(&cancel),
+            )
+            .await?;
+        let locs: Vec<lsp::Location> = serde_json::from_value::<Option<_>>(result)
+            .map_err(|e| IdeError::internal(format!("typescript.goToSourceDefinition: {e}")))?
+            .unwrap_or_default();
+        let conv = self.conv(t.enc());
+        Ok(locs.iter().filter_map(|l| conv.location(l)).collect())
+    }
+
+    /// Opens the `tsconfig.json` / `jsconfig.json` of `doc`'s project, or the TS Server log:
+    /// vtsls answers with `window/showDocument` (or a message when there is none).
+    pub async fn open_typescript_file(&self, doc: DocId, what: TypeScriptFile) -> IdeResult<()> {
+        let (command, with_uri) = match what {
+            TypeScriptFile::ProjectConfig => {
+                let snap = self.snapshot(doc)?;
+                let js = snap.language.as_str().starts_with("javascript");
+                (if js { "javascript.goToProjectConfig" } else { "typescript.goToProjectConfig" }, true)
+            }
+            TypeScriptFile::ServerLog => ("typescript.openTsServerLog", false),
+        };
+        self.vtsls_command(doc, command, |snap, _| Some(if with_uri { json!([snap.uri]) } else { json!([]) }), None)
+            .await?;
+        Ok(())
+    }
+
+    /// The files tsserver suggests for vtsls' Move to File `command` (from a code action).
+    pub async fn move_to_file_targets(
+        &self,
+        doc: DocId,
+        command: Command,
+        cancel: CancellationToken,
+    ) -> IdeResult<Vec<PathBuf>> {
+        let snap = self.snapshot(doc)?;
+        let request = ts_file_moves::move_to_file_suggestions_request(&snap.path, &command.arguments)
+            .ok_or_else(|| IdeError::invalid("invalid Move to File command"))?;
+        let (_, result) = self
+            .vtsls_command(doc, ts_file_moves::COMMAND, |_, _| request.get("arguments").cloned(), Some(&cancel))
+            .await?;
+        Ok(ts_file_moves::move_to_file_suggestions(&result))
+    }
+
     /// Whether a server of `doc` (`server`, when given) provides the command `name`. Code actions
     /// can carry commands other editors' extensions run themselves after the edit (vtsls'
     /// `_typescript.didOrganizeImports`): no server provides those.
@@ -2948,6 +3116,11 @@ impl LspManager {
             let prepared = join_all(targets.iter().map(|t| self.prepare_rename_on(snap, t, pos))).await;
             let able: Vec<&Target> =
                 targets.iter().zip(prepared).filter(|(_, r)| matches!(r, Ok(Some(_)))).map(|(t, _)| t).collect();
+            // CSS Modules Kit (vtsls) renames a class in the stylesheet and its scripts; the CSS
+            // server's own edit replaces the whole selector (`.button`) and would drop the dot.
+            if able.iter().any(|t| t.server.name == "vtsls") {
+                return able.into_iter().filter(|t| t.server.name != CSS_SERVER).collect();
+            }
             if !able.is_empty() {
                 return able;
             }
@@ -3003,7 +3176,7 @@ impl LspManager {
                 })
                 .collect()
         };
-        let w = self.widened(snap, t, pos, cancel, query, files).await?;
+        let w = self.widened(snap, t, pos, cancel, query, files, |_| {}).await?;
         // The second edit covers the first: its files stay analysed.
         let mut edit = w.second.unwrap_or(w.first);
         let mut more: BTreeMap<PathBuf, Vec<TextEdit>> = BTreeMap::new();
@@ -3258,10 +3431,17 @@ impl LspManager {
             if changes.is_empty() {
                 continue;
             }
+            // jdtls rebuilds a source file that changed on disk but keeps the diagnostics of the
+            // open files it checked before: a reference to a class another tool adds after
+            // rewriting the open file stays "cannot be resolved" until the file is reopened.
+            // Sending the open files again makes it check them against the new sources.
+            let recheck_open = jdtls && changes.iter().any(|(p, _)| p.extension().is_some_and(|e| e == "java"));
             let changes: Vec<Value> =
                 changes.iter().map(|(p, c)| json!({ "uri": uri::path_to_uri(p), "type": *c as u8 })).collect();
             if let Err(e) = run.peer.notify("workspace/didChangeWatchedFiles", json!({ "changes": changes })) {
                 tracing::debug!("{}: didChangeWatchedFiles: {e}", s.name);
+            } else if recheck_open {
+                self.resync_documents(&s, run.generation);
             }
         }
     }
@@ -3642,7 +3822,7 @@ impl LspManager {
                 let files = |v: &Vec<HierarchyItem>| {
                     v.iter().filter(|i| i.uri.is_none()).map(|i| i.path.to_path_buf()).collect()
                 };
-                let w = self.widened(&snap, t, pos, cancel, query, files).await?;
+                let w = self.widened(&snap, t, pos, cancel, query, files, |_| {}).await?;
                 (w.second.unwrap_or(w.first), w.incomplete)
             }
             HierarchyDirection::Outgoing => (query().await?, None),
@@ -4503,6 +4683,21 @@ impl LspManager {
         }
     }
 
+    /// Stops `server` on request. It stays down until a document it serves is opened again,
+    /// which starts it like any first start.
+    pub async fn stop(&self, server: ide_core::ServerId) -> IdeResult<()> {
+        let _reconfigure = self.reconfigure_lock.lock().await;
+        let s = self
+            .servers
+            .lock()
+            .iter()
+            .find(|s| s.id == server)
+            .cloned()
+            .ok_or_else(|| IdeError::not_found(format!("unknown language server {server}")))?;
+        self.stop_instance(&s, true).await;
+        Ok(())
+    }
+
     /// Gracefully stops the current instance (`shutdown` + `exit`, then kill).
     async fn stop_instance(&self, server: &Arc<Server>, final_stop: bool) {
         let Some(run) = server.begin_stop(&self.sink, final_stop) else {
@@ -4638,6 +4833,36 @@ mod code_action_tests {
         assert!(!source_actions_only(&kinds(&["quickfix"])));
         assert!(!source_actions_only(&kinds(&["source.organizeImports", "refactor"])));
         assert!(!source_actions_only(&kinds(&["sourcefoo"])));
+    }
+}
+
+#[cfg(test)]
+mod java_method_reference_tests {
+    use super::java_method_reference_at;
+    use crate::text::DocText;
+    use ide_core::Pos;
+
+    #[test]
+    fn finds_the_method_name_of_a_method_reference() {
+        let text = DocText::new("wrapper.set(XbkBtbOutNotice::getUpdateTime, now);");
+        let col = "wrapper.set(XbkBtbOutNotice::get".len() as u32;
+        assert!(java_method_reference_at(&text, Pos::new(0, col)));
+    }
+
+    #[test]
+    fn allows_whitespace_around_the_method_reference_operator() {
+        let text = DocText::new("wrapper.set(XbkBtbOutNotice :: getUpdateTime, now);");
+        let col = "wrapper.set(XbkBtbOutNotice :: get".len() as u32;
+        assert!(java_method_reference_at(&text, Pos::new(0, col)));
+    }
+
+    #[test]
+    fn ignores_regular_calls_and_the_referenced_type() {
+        let text = DocText::new("wrapper.set(XbkBtbOutNotice::getUpdateTime, now);");
+        let type_col = "wrapper.set(XbkBtbOutNotice".len() as u32;
+        assert!(!java_method_reference_at(&text, Pos::new(0, type_col)));
+        let call = DocText::new("wrapper.set(getUpdateTime(), now);");
+        assert!(!java_method_reference_at(&call, Pos::new(0, "wrapper.set(get".len() as u32)));
     }
 }
 

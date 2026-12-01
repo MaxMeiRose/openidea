@@ -336,20 +336,36 @@ pub async fn lsp_inline_completion(
     let plugin = match plugin_providers(host, window, doc, ProviderKind::InlineCompletion) {
         Some((plugins, d)) if !matches!(&result, Ok(items) if !items.is_empty()) => {
             let cancel = cancel.clone();
-            plugin_call(move || plugins.provide_inline_completion(&d, pos, &cancel)).await.flatten()
+            plugin_call(move || {
+                let offered = plugins.offers_inline_completion(&d.language);
+                (offered, plugins.provide_inline_completion(&d, pos, &cancel).map(|(_, s)| s))
+            })
+            .await
         }
         _ => None,
     };
     host.end_request(request);
+    inline_items(result, plugin)
+}
+
+/// The plugin's suggestion, else the servers'. When a plugin offers ghost text
+/// for the document, "no server supports inline completion" is not returned:
+/// the editor would stop asking while typing for 30 s, and a plugin that had
+/// nothing this time (cancelled by the next keystroke) may have some next time.
+fn inline_items(
+    servers: IdeResult<Vec<InlineCompletionItem>>,
+    plugin: Option<(bool, Option<ide_plugin::InlineSuggestion>)>,
+) -> IdeResult<Vec<InlineCompletionItem>> {
     match plugin {
-        Some((_, s)) => Ok(vec![InlineCompletionItem {
+        Some((_, Some(s))) => Ok(vec![InlineCompletionItem {
             insert_text: s.insert_text,
             range: s.replace,
             filter_text: None,
             command: None,
             server: PLUGIN_SERVER,
         }]),
-        None => result,
+        Some((true, None)) => provider_server(servers),
+        _ => servers,
     }
 }
 
@@ -639,6 +655,73 @@ pub async fn lsp_file_references(
     result
 }
 
+/// The header of the document's source file or the source of its header (C, C++,
+/// Objective-C) as clangd finds it; `None` without clangd or an answer. Cancel with
+/// `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_switch_source_header(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+) -> IdeResult<Option<String>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.switch_source_header(doc, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    Ok(result?.map(|path| path.to_string_lossy().into_owned()))
+}
+
+/// Go to Source Definition (vtsls): the JavaScript implementation of the symbol at `pos`
+/// instead of its `.d.ts`. Cancel with `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_source_definition(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    pos: Pos,
+) -> IdeResult<Vec<Location>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.source_definition(doc, pos, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    result
+}
+
+/// Has vtsls open the document's `tsconfig.json` / `jsconfig.json` or the TS Server log.
+#[command(trust = trusted)]
+pub async fn lsp_open_typescript_file(host: &Host, window: &str, doc: DocId, what: TypeScriptFile) -> IdeResult<()> {
+    let lsp = host.project(window)?.lsp.clone();
+    lsp.open_typescript_file(doc, what).await
+}
+
+/// The files tsserver suggests for vtsls' Move to File code action `command`. Cancel with
+/// `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_move_to_file_targets(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    command: Command,
+) -> IdeResult<Vec<ide_core::IpcPath>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.move_to_file_targets(doc, command, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    Ok(result?.into_iter().map(ide_core::IpcPath::from).collect())
+}
+
 /// Implementations of the symbols at `positions`, one list per position (the
 /// editor's "is implemented / overridden" gutter markers). Cancel with
 /// `cancel_request(request)`.
@@ -846,7 +929,7 @@ pub async fn lsp_library_sources(
 
 #[command(trust = trusted)]
 pub async fn lsp_resolve_class_file(host: &Host, window: &str, path: std::path::PathBuf) -> IdeResult<String> {
-    // Opens compiled classes through JDT, with project source taking priority on disk.
+    // Opens compiled classes through JDT as decompiled class documents.
     let archive = ide_vfs::split_archive_path(&path);
     host.project(window)?.lsp.java_class_file(&path, archive).await
 }
@@ -1836,6 +1919,23 @@ pub async fn lsp_format_text(
     crate::formatter::format_text(host, window, path, text, options).await
 }
 
+/// Apply Ruff's safe lint fixes (`ruff check --fix-only`) to the current unsaved Python document.
+#[command(trust = trusted)]
+pub async fn ruff_fix(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<TextEdit>> {
+    crate::formatter::ruff_fix(host, window, doc).await
+}
+
+/// Apply Ruff's safe lint fixes to a Python text snapshot without writing the file.
+#[command(trust = trusted)]
+pub async fn ruff_fix_text(
+    host: &Host,
+    window: &str,
+    path: std::path::PathBuf,
+    text: String,
+) -> IdeResult<Vec<TextEdit>> {
+    crate::formatter::ruff_fix_text(host, window, path, text).await
+}
+
 #[command(trust = trusted)]
 pub async fn lsp_source_action_text(
     host: &Host,
@@ -1877,6 +1977,29 @@ pub async fn lsp_snapshot_diagnostics(
     let language = project.documents.language_of(&path, text.lines().next()).language;
     let cancel = host.begin_project_read_request(window, request);
     let result = project.lsp.snapshot_diagnostics(&path, &language, &text, &cancel).await;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = trusted)]
+pub async fn lsp_snapshot_completion(
+    host: &Host,
+    window: &str,
+    path: std::path::PathBuf,
+    text: String,
+    pos: Pos,
+    request: RequestId,
+) -> IdeResult<Vec<CompletionItem>> {
+    let project = host.project(window)?;
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(IdeError::invalid("a text snapshot requires a file path"));
+    }
+    if text.len() as u64 > ide_vfs::LARGE_FILE_THRESHOLD {
+        return Ok(Vec::new());
+    }
+    let language = project.documents.language_of(&path, text.lines().next()).language;
+    let cancel = host.begin_project_read_request(window, request);
+    let result = project.lsp.snapshot_completion(&path, &language, &text, pos, &cancel).await;
     host.end_request(request);
     result
 }
@@ -2055,6 +2178,12 @@ pub async fn lsp_restart(host: &Host, window: &str, server: ServerId) -> IdeResu
         bridge.schedule();
     }
     Ok(())
+}
+
+/// Stops a language server; it starts again when a file it serves is opened.
+#[command(trust = trusted)]
+pub async fn lsp_stop(host: &Host, window: &str, server: ServerId) -> IdeResult<()> {
+    host.project(window)?.lsp.stop(server).await
 }
 
 /// Restarts the language servers named `name` in every open project, so a tool installed or
@@ -2292,6 +2421,7 @@ pub async fn plugin_language_visuals(host: &Host, window: &str, doc: DocId) -> I
     let project = host.project(window)?;
     let snap = project.documents.snapshot(doc)?;
     let generation = project.lsp.injection_generation();
+    let root = project.root.clone();
     blocking(move || {
         let d = ProviderDocument {
             path: snap.path.0,
@@ -2311,8 +2441,8 @@ pub async fn plugin_language_visuals(host: &Host, window: &str, doc: DocId) -> I
         {
             out.injections = plugins.provide_injections(&d);
             out.colors = plugins.language_colors(&d);
-            out.gutter_actions = plugins.language_gutter_actions(&d);
-            out.hover_actions = plugins.language_hover_actions(&d);
+            out.gutter_actions = plugins.language_gutter_actions(&d, Some(&root));
+            out.hover_actions = plugins.language_hover_actions(&d, Some(&root));
         }
         project.lsp.set_injections_at(
             doc,
@@ -2362,6 +2492,19 @@ pub fn plugin_formatters() -> IdeResult<Vec<crate::plugins::language_features::F
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_plugin_offering_ghost_text_keeps_the_editor_asking() {
+        use super::*;
+        let none = || Err(ide_core::IdeError::unavailable("No server supports inline completion"));
+        // Nothing this time (cancelled by the next keystroke): an empty answer, not "unavailable".
+        assert!(inline_items(none(), Some((true, None))).unwrap().is_empty());
+        // No plugin for this language: the servers' answer as it is.
+        assert!(inline_items(none(), Some((false, None))).is_err());
+        assert!(inline_items(none(), None).is_err());
+        let s = ide_plugin::InlineSuggestion { insert_text: "a + b".into(), replace: None };
+        assert_eq!(inline_items(none(), Some((true, Some(s)))).unwrap()[0].insert_text, "a + b");
+    }
+
     #[test]
     fn a_completion_word_is_its_line_and_what_precedes_it() {
         use super::*;
@@ -3235,6 +3378,9 @@ ide_command::domain!(
     lsp_extract_interface_info,
     lsp_format,
     lsp_format_text,
+    ruff_fix,
+    ruff_fix_text,
+    lsp_snapshot_completion,
     lsp_snapshot_diagnostics,
     lsp_source_action_text,
     lsp_goto,
@@ -3244,6 +3390,10 @@ ide_command::domain!(
     lsp_hover,
     lsp_implementation_locations,
     lsp_file_references,
+    lsp_switch_source_header,
+    lsp_source_definition,
+    lsp_open_typescript_file,
+    lsp_move_to_file_targets,
     lsp_implementations,
     lsp_inlay_hints,
     lsp_inline_completion,
@@ -3262,6 +3412,7 @@ ide_command::domain!(
     lsp_resolve_command,
     lsp_resolve_completion,
     lsp_restart,
+    lsp_stop,
     lsp_semantic_tokens,
     lsp_servers,
     lsp_signature_help,

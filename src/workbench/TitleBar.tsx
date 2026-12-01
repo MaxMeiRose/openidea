@@ -2,6 +2,7 @@ import { ContributedToolbar } from "./ContributedToolbar";
 import { useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { useActions } from "@/platform/actions";
+import { isWebMode } from "@/platform/webBridge";
 import { shortcutLabel, useKeymap } from "@/platform/keymap";
 import { basename, useProject } from "@/platform/project";
 import { BarButton, Icon, IconButton, Menu, type MenuItem, showContextMenu, T } from "@/ui";
@@ -34,7 +35,9 @@ import { useNativeTitlebar } from "./nativeTitlebar";
 import { useDocumentTitle } from "./documentTitle";
 import { windowDragRegion } from "./window-drag";
 import { useToolbarCenter } from "./toolbarCenter";
+import { useProjectGradientAnchor } from "./projectGradient";
 import { useToolbarLabelWidth } from "./toolbarLabelWidth";
+import { useGitEnabled } from "@/platform/gitEnabled";
 
 export function orderTitleItems(items: Iterable<TitleItemContribution>) {
   const all = [...items];
@@ -86,7 +89,7 @@ function ProjectButton() {
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
-        <span className={styles.avatar} aria-hidden="true">
+        <span className={styles.avatar} aria-hidden="true" data-project-widget-icon="">
           <ProjectAvatar name={label} root={root} />
         </span>
         <span className={styles.widgetText} data-toolbar-label="">
@@ -107,6 +110,7 @@ const VCS_FALLBACK_ACTIONS = ["vcs.createRepository", "vcs.clone", "vcs.localHis
 
 /** "Version Control ▾" shown while no VCS widget is contributed (project without a repository). */
 function VcsFallback() {
+  const gitOn = useGitEnabled();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLButtonElement>(null);
   const actions = useActions((s) => s.actions);
@@ -114,7 +118,8 @@ function VcsFallback() {
     () => VCS_FALLBACK_ACTIONS.filter((id) => actions.has(id)).map((action) => ({ kind: "action", action })),
     [actions],
   );
-  if (!items.length) return null;
+  // Git integration off: no Version Control widget at all (Local History stays in Find Action).
+  if (!gitOn || !items.length) return null;
   return (
     <>
       <BarButton
@@ -166,8 +171,8 @@ export function customizeToolbarItems(
 }
 
 /**
- * IDEA's main toolbar gear: Run Anything, Settings, Plugins, quick switches, toolbar customization, updates.
- * With `preview`, a theme under the pointer shows as in Quick Switch.
+ * IDEA's main toolbar gear: Run Anything, Project Structure, Settings, Plugins, quick switches,
+ * toolbar customization, updates. With `preview`, a theme under the pointer shows as in Quick Switch.
  */
 export function gearMenuItems(
   themeId: string,
@@ -180,6 +185,7 @@ export function gearMenuItems(
   return [
     { kind: "action", action: "runAnything.show" },
     { kind: "separator" },
+    { kind: "action", action: "file.projectStructure" },
     { kind: "action", action: "file.settings" },
     { kind: "action", action: "plugins.settings" },
     { kind: "separator" },
@@ -325,6 +331,7 @@ export function TitleBar({
 }) {
   const overlay = usePlatform((s) => s.overlayTitleBar);
   const frameless = usePlatform((s) => s.framelessTitleBar);
+  const showMainMenu = frameless || isWebMode();
   const windowButtons = usePlatform((s) => s.windowButtons);
   const { map, shown, menu } = useToolbar();
   const [menuExpanded, setMenuExpanded] = useState(false);
@@ -335,6 +342,7 @@ export function TitleBar({
   useToolbarLabelWidth(toolbar ? bar : null);
   const centered = toolbar && !menuExpanded && !minimal && shown.center.length > 0;
   useToolbarCenter(bar, centered);
+  useProjectGradientAnchor(bar, toolbar);
   const className = clsx(
     styles.bar,
     overlay && styles.overlay,
@@ -342,7 +350,7 @@ export function TitleBar({
     frameless && captionButtons(windowButtons, "left", dialog).length > 0 && styles.captionsAtLeft,
     frameless && captionButtons(windowButtons, "right", dialog).length === 0 && styles.noCaptionsAtRight,
   );
-  // Where the title bar carries the main menu (Windows, Linux) it stays, or nothing
+  // Where the title bar carries the main menu (Windows, Linux, web) it stays, or nothing
   // would lead back out of Distraction Free Mode or bring the toolbar back.
   if (bare || compact)
     return (
@@ -353,13 +361,13 @@ export function TitleBar({
         data-titlebar={compact ? "compact" : "bare"}
       >
         {frameless && <WindowControls side="left" />}
-        {frameless && <MainMenu />}
+        {showMainMenu && <MainMenu />}
         {compact ? <CompactTitle title={title} /> : frameless && <div className={styles.drag} {...windowDragRegion} />}
         {frameless && <WindowControls side="right" />}
       </header>
     );
   const entry = (id: string) => <ToolbarEntry key={id} id={id} items={map} />;
-  const menuRow = frameless && !minimal && separateMenu;
+  const menuRow = showMainMenu && !minimal && separateMenu;
   const header = (
     <header
       ref={setBar}
@@ -372,7 +380,7 @@ export function TitleBar({
       }}
     >
       {frameless && <WindowControls side="left" dialog={dialog} />}
-      {frameless && !minimal && !separateMenu && <MainMenu onExpandedChange={setMenuExpanded} />}
+      {showMainMenu && !minimal && !separateMenu && <MainMenu onExpandedChange={setMenuExpanded} />}
       {title && (
         <span className={styles.windowTitle} {...windowDragRegion}>
           {typeof title === "string" ? <T>{title}</T> : title}

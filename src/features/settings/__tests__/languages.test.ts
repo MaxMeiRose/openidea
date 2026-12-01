@@ -201,6 +201,12 @@ describe("languages settings", () => {
     expect(v.prettier).toMatchObject({ prefer: false, runOnSave: false });
   });
 
+  it("gives dprint opt-in settings without a language list", () => {
+    expect(validateLanguages({}).dprint).toEqual({ ...DEFAULT_LANGUAGES.prettier, languages: [] });
+    const v = validateLanguages({ dprint: { path: " ./bin/dprint ", prefer: true, runOnSave: true } });
+    expect(v.dprint).toMatchObject({ path: "./bin/dprint", languages: [], prefer: true, runOnSave: true });
+  });
+
   it("enables Ruff for Python by default and keeps its settings separate", () => {
     expect(validateLanguages({}).ruff).toMatchObject({
       path: "",
@@ -208,6 +214,7 @@ describe("languages settings", () => {
       languages: ["python"],
       prefer: false,
       runOnSave: false,
+      fixOnSave: false,
     });
     const v = validateLanguages({
       ruff: {
@@ -216,6 +223,7 @@ describe("languages settings", () => {
         languages: ["python", null, "python", "pyi"],
         prefer: true,
         runOnSave: true,
+        fixOnSave: true,
       },
     });
     expect(v.ruff).toEqual({
@@ -224,8 +232,11 @@ describe("languages settings", () => {
       languages: ["python", "pyi"],
       prefer: true,
       runOnSave: true,
+      fixOnSave: true,
     });
     expect(v.prettier).toEqual(DEFAULT_LANGUAGES.prettier);
+    expect(validateLanguages({ ruff: { fixOnSave: "yes" } }).ruff.fixOnSave).toBe(false);
+    expect(validateLanguages({ ruff: { runOnSave: true } }).ruff.fixOnSave).toBe(false);
   });
 
   it("leaves the Markdown preview font size unset (editor font) and keeps a set one in 8..72", () => {
@@ -384,13 +395,16 @@ describe("language pages", () => {
       "Java",
       "JavaScript Runtime",
       "Markdown",
+      "JSON Schema Mappings",
       "Python",
       "PHP",
       "Prettier",
       "oxfmt",
       "Biome",
+      "dprint",
       "Ruby",
       "Rust",
+      "Swift",
       "TypeScript",
       "Zig",
     ]);
@@ -404,6 +418,8 @@ describe("language pages", () => {
       "All Interpreters",
       "Dependencies",
       "Docstrings",
+      "Testing",
+      "Profiler",
       "Ruff",
       "Black formatter",
     ]);
@@ -411,6 +427,8 @@ describe("language pages", () => {
       "python.interpreters",
       "python.interpreter",
       "python.docstrings",
+      "python.testing",
+      "python.profiler",
       "python.ruff",
       "python.black",
     ]);

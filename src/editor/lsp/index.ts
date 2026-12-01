@@ -1,3 +1,4 @@
+import { MOVE_TO_FILE_COMMAND, moveToFile } from "./typescriptCommands";
 import { serverCodeLenses } from "./serverCodeLens";
 /**
  * LSP-backed editor features: completion, diagnostics, hover / quick docs,
@@ -82,9 +83,10 @@ export function lspExtensions(ctx: EditorDocContext): Extension[] {
 }
 
 /**
- * A notebook code cell: completion, hover / quick docs, parameter info, diagnostics, highlights
- * and ⌘/Ctrl-click navigation. Features that edit other files or need an editor tab (rename,
- * intentions, inlay hints, lenses) stay with text editors.
+ * A notebook code cell: completion, hover / quick docs, parameter info, diagnostics, highlights,
+ * ⌘/Ctrl-click navigation and the intentions menu (⌥↵), which is where a language contributes its
+ * own entries (Python's "create function") next to the server's code actions. Features that edit
+ * other files or need an editor tab (rename, inlay hints, lenses) stay with text editors.
  */
 export function cellLspExtensions(ctx: EditorDocContext): Extension[] {
   return [
@@ -96,6 +98,7 @@ export function cellLspExtensions(ctx: EditorDocContext): Extension[] {
     signatureExtension(),
     completionExtension(),
     navigationExtension(),
+    intentionsExtension(),
   ];
 }
 
@@ -132,6 +135,7 @@ export function activate(): () => void {
     registerOverlay({ id: "editor-lsp.extractInterfaceDialog", component: ExtractInterfaceDialog }),
     registerOverlay({ id: "editor-lsp.memberChooser", component: MemberChooserDialog }),
     registerClientCommand(JAVA_REFACTORING_COMMAND, runJavaRefactoringCommand),
+    registerClientCommand(MOVE_TO_FILE_COMMAND, moveToFile),
     registerEditorBanner(outsideProjectBanner),
     registerStatusItem({ id: "editor-lsp.usagesStatus", align: "left", priority: 10, component: UsagesStatus }),
     // IDEA's Documentation tool window: right side, listed once F1 moved documentation there.

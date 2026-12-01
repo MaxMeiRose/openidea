@@ -466,24 +466,35 @@ export async function setAmend(on: boolean, target: EarlierAmend | null = null) 
     useVcs.getState().root === project &&
     amendRootFor(currentPlan()) === previewRoot;
   let head = target?.commit;
-  try {
-    if (!head)
-      [head] = await call(
-        commands.vcsLog(previewRoot, {
-          branch: "HEAD",
-          path: null,
-          author: null,
-          text: null,
-          range: null,
-          skip: 0,
-          limit: 1,
-        }),
-      );
-  } catch {
-    // No commits yet.
+  let messages = head ? [head.message] : [];
+  if (!head) {
+    // As IDEA: the single root's HEAD; with several, the HEAD of each repository the included
+    // files belong to (their messages joined), and none while nothing is included.
+    const sources = previewRoot ? [previewRoot] : amendedRepositories();
+    const heads = await Promise.all(
+      sources.map((repo) =>
+        call(
+          commands.vcsLog(repo, {
+            branch: "HEAD",
+            path: null,
+            author: null,
+            text: null,
+            range: null,
+            skip: 0,
+            limit: 1,
+          }),
+        ).then(
+          ([commit]) => commit,
+          // No commits yet.
+          () => undefined,
+        ),
+      ),
+    );
+    if (previewRoot) head = heads[0];
+    messages = heads.flatMap((commit) => (commit ? [commit.message] : []));
   }
   if (!current()) return;
-  const last = head?.message.replace(/\s+$/, "");
+  const last = [...new Set(messages.map((m) => m.replace(/\s+$/, "")).filter((m) => m.trim()))].join("\n");
   const beforeMessage = before.message;
   if (last && useCommit.getState().message === beforeMessage && beforeMessage.trim() !== last.trim()) {
     if (!amendData) rememberMessage(beforeMessage);
@@ -520,6 +531,12 @@ export async function setAmend(on: boolean, target: EarlierAmend | null = null) 
     return;
   }
   if (current()) useCommit.setState({ amendPreview: null });
+}
+
+/** With several repositories, those holding the included files; none while nothing is included. */
+function amendedRepositories(): Array<string | null> {
+  const plan = currentPlan();
+  return plan.included.length ? plan.repositories : [];
 }
 
 function resetAmendDraft() {
@@ -573,7 +590,8 @@ export function keepMessageAfterCommit(committed: string, clear: boolean, finish
     finished.root &&
     (active || (finished.text !== null && readDraft(finished.root, finished.list) === finished.text))
   ) {
-    writeDraft(finished.root, finished.list, clear ? "" : null);
+    // Clear drops it. Otherwise the message left in the field is the next draft, including after a restart.
+    writeDraft(finished.root, finished.list, clear ? "" : messageAfterCommit(committed, false) || null);
   }
   if (!active) return;
   const message = messageAfterCommit(committed, clear);
@@ -632,7 +650,7 @@ function includedChangelist(checks = useCommit.getState().checks): string {
 /** Prefills and restores Git's messages around operations while preserving the draft. */
 export function installCommitMessages(): () => void {
   const repoFor = (s: ReturnType<typeof useVcs.getState>) =>
-    s.root ? (s.repo ?? s.roots[0] ?? (s.available ? s.root : null)) : null;
+    s.root ? (s.repo ?? s.roots[0] ?? (s.available && s.unavailableRoots.length === 0 ? s.root : null)) : null;
   let stopMessages: (() => void) | undefined;
   const syncAppliedCommit = () => {
     const { prepared, pendingApply } = latestMessages;

@@ -42,6 +42,7 @@ import { foldEffect } from "@codemirror/language";
 import { backendFolds, compactFoldFits, setBackendFolds, type BackendFold } from "../cm/folding";
 import { setSyntaxHighlights } from "../cm/syntaxHighlight";
 import {
+  appearanceEffects,
   caretFor,
   compartments,
   detectIndent,
@@ -52,7 +53,6 @@ import {
   hardWrapAt,
   heavyExtension,
   indentExtension,
-  lineNumbersExtension,
   prefsFor,
   prefsOf,
   readOnlyExtension,
@@ -60,7 +60,7 @@ import {
   wrapExtension,
   HEAVY_LIMIT,
 } from "../cm/setup";
-import { setMethodLines, softWrapActive } from "../cm/prefs";
+import { localAppearanceField, setMethodLines, softWrapActive } from "../cm/prefs";
 import type { EditorSlot } from "./slot";
 import { tx } from "@/platform/i18n";
 import { logError } from "@/platform/errorLog";
@@ -195,10 +195,32 @@ export class ModifiedRanges {
     }
   }
 
+  /**
+   * `changes` put back text from the VCS version (a rollback): what they inserted is not an edit
+   * of the user's, so save cleanup leaves it alone; ranges recorded there before are dropped.
+   */
+  restore(changes: ChangeSet) {
+    if (this.all) return;
+    this.map(changes);
+    const restored: Array<[number, number]> = [];
+    changes.iterChangedRanges((_fa, _ta, fromB, toB) => restored.push([fromB, toB]), true);
+    this.ranges = this.ranges.filter(([a, b]) => !restored.some(([from, to]) => from <= a && b <= to));
+  }
+
   clear() {
     this.ranges = [];
     this.all = false;
   }
+}
+
+/** User events of edits that put back text from the VCS version: a diff's revert arrow, a gutter rollback. */
+const RESTORE_EVENTS = ["revert", "input.rollback"];
+
+/** Whether `tr` (or an edit with user event `event`) puts back text from the VCS version. */
+export function restoresVcsText(tr: Transaction | string): boolean {
+  return typeof tr === "string"
+    ? RESTORE_EVENTS.some((e) => tr === e || tr.startsWith(`${e}.`))
+    : RESTORE_EVENTS.some((e) => tr.isUserEvent(e));
 }
 
 /** 0-based start lines of functions / methods in an outline (method separators). */
@@ -227,12 +249,14 @@ export function saveCleanupChanges(
     protectLines: Set<number>;
     allLines?: boolean;
     trailingBlankLines?: boolean;
+    /** The end of the text was restored from the VCS version: its blank lines and line break stay. */
+    keepEnd?: boolean;
   },
 ): Array<{ from: number; to: number; insert?: string }> {
   const changes: Array<{ from: number; to: number; insert?: string }> = [];
   const doc = state.doc;
   let blankFrom = doc.length;
-  if (opts.trailingBlankLines) {
+  if (opts.trailingBlankLines && !opts.keepEnd) {
     // Keep exactly one line break after the last non-blank line.
     const m = /\n[ \t\n]*$/.exec(doc.sliceString(Math.max(0, doc.length - 10_000)));
     if (m && m[0].indexOf("\n", 1) >= 0) blankFrom = doc.length - m[0].length + 1;
@@ -255,7 +279,7 @@ export function saveCleanupChanges(
     }
   }
   if (blankFrom < doc.length) changes.push({ from: blankFrom, to: doc.length });
-  else if (opts.finalNewline && doc.length > 0 && doc.sliceString(doc.length - 1) !== "\n")
+  else if (opts.finalNewline && !opts.keepEnd && doc.length > 0 && doc.sliceString(doc.length - 1) !== "\n")
     changes.push({ from: doc.length, to: doc.length, insert: "\n" });
   return changes;
 }
@@ -270,6 +294,8 @@ export class DocModel {
   /** Views outside the tab system sharing this document (e.g. the editable side of a diff). */
   readonly attachments = new Set<DocAttachmentTarget>();
   readonly modified = new ModifiedRanges();
+  /** The end of the text was last changed by a rollback to the VCS version (see [`restoresVcsText`]). */
+  private endRestored = false;
   info: LanguageInfo | undefined;
   /** Effective `.editorconfig` properties at open time. */
   editorconfig: EditorConfigProps | null = null;
@@ -448,15 +474,32 @@ export class DocModel {
     return this.slots.values().next().value ?? null;
   }
 
-  onLocal(changes: ChangeSet, origin: EditorSlot | DocAttachmentTarget) {
+  /** `restored`: the changes put back text from the VCS version ([`restoresVcsText`]). */
+  onLocal(changes: ChangeSet, origin: EditorSlot | DocAttachmentTarget, restored = false) {
+    // Dirty first: whatever fails below (stale touched-range coordinates, a reused model whose
+    // transport disagrees), the edit must still be saveable — a false `dirty` turns save(),
+    // Save All, the autosave on close and the close prompt into silent no-ops.
+    if (!this.meta.dirty) this.setMeta({ dirty: true });
     this.sync.local(changes);
-    this.modified.add(changes);
+    let end = false;
+    changes.iterChangedRanges((_fromA, toA) => {
+      if (toA === changes.length) end = true;
+    });
+    if (end) this.endRestored = restored;
     this.changeCounter++;
     for (const s of this.slots)
       if (s !== origin) s.applyExternal(changes, [mirroredChange.of(true), Transaction.addToHistory.of(false)]);
     for (const a of this.attachments)
       if (a !== origin) a.applyExternal(changes, [mirroredChange.of(true), Transaction.addToHistory.of(false)]);
-    if (!this.meta.dirty) this.setMeta({ dirty: true });
+    try {
+      if (restored) this.modified.restore(changes);
+      else this.modified.add(changes);
+    } catch (e) {
+      // The ranges only decide which lines save-time whitespace trimming touches.
+      console.warn(`document ${this.path}: touched ranges dropped`, e);
+      this.modified.clear();
+      this.modified.all = true;
+    }
     this.scheduleRefresh();
   }
 
@@ -585,21 +628,9 @@ export class DocModel {
       compartments.sticky.reconfigure(stickyExtension(editor, this.meta.language)),
       compartments.font.reconfigure(fontExtension(editor)),
       compartments.comments.reconfigure(commentTokens(this.info, this.meta.language)),
-      compartments.lineNumbers.reconfigure(lineNumbersExtension(editor)),
       compartments.folding.reconfigure(foldingFor(editor)),
       compartments.caret.reconfigure(caretFor(editor)),
-      compartments.heavy.reconfigure(heavyExtension(this.sync.localText.length, editor)),
       compartments.distractionFree.reconfigure(distractionFreeExtension(editor)),
-      compartments.prefs.reconfigure(
-        prefsFor({
-          settings: editor,
-          path: this.path,
-          info: this.info,
-          readOnly: this.meta.readOnly,
-          wrapOverride: this.softWrapOverride,
-          renderedDocsOverride: this.renderedDocsOverride,
-        }),
-      ),
     ];
     // LSP contributions read completion / hover timings when they are built.
     const p = prefsOf(editor);
@@ -607,7 +638,19 @@ export class DocModel {
     const rebuild = !!this.contributionPrefs && sig !== this.contributionPrefs;
     this.contributionPrefs = sig;
     for (const s of this.slots) {
-      s.reconfigure(effects);
+      s.reconfigure([
+        ...effects,
+        ...appearanceEffects({
+          settings: editor,
+          path: this.path,
+          info: this.info,
+          readOnly: this.meta.readOnly,
+          docLength: this.sync.localText.length,
+          appearanceOverride: s.currentState().field(localAppearanceField, false),
+          wrapOverride: this.softWrapOverride,
+          renderedDocsOverride: this.renderedDocsOverride,
+        }),
+      ]);
       if (rebuild) s.syncContributions(true);
     }
   }
@@ -634,6 +677,7 @@ export class DocModel {
             readOnly,
             wrapOverride: this.softWrapOverride,
             renderedDocsOverride: this.renderedDocsOverride,
+            appearanceOverride: s.currentState().field(localAppearanceField, false),
           }),
         ),
       ]);
@@ -643,7 +687,12 @@ export class DocModel {
 
   setHeavy() {
     const len = this.sync.localText.length;
-    for (const s of this.slots) s.reconfigure([compartments.heavy.reconfigure(heavyExtension(len, this.settings()))]);
+    for (const s of this.slots)
+      s.reconfigure([
+        compartments.heavy.reconfigure(
+          heavyExtension(len, this.settings(), s.currentState().field(localAppearanceField, false)),
+        ),
+      ]);
   }
 
   // --- background refresh (folding ranges, outline) -------------------------
@@ -730,7 +779,10 @@ export class DocModel {
 
   save(reason: "explicit" | "auto" | "exact"): Promise<void> {
     const run = async () => {
-      if (this.closed || this.meta.readOnly || !this.meta.dirty) return;
+      // `dirty` can lag behind the buffer: a dropped backend event (a file opened under two path
+      // spellings has only one model receiving them) or a reused model. Only a buffer with
+      // nothing left to send is a real no-op — otherwise Ctrl+S would silently write nothing.
+      if (this.closed || this.meta.readOnly || (!this.meta.dirty && this.sync.idle)) return;
       const slot = this.primarySlot();
       if (reason === "explicit") {
         for (const p of _saveParticipants()) {
@@ -760,6 +812,7 @@ export class DocModel {
           protectLines: g.keepTrailingOnCaretLine ? protectLines : new Set(),
           allLines: g.stripTrailingScope === "all",
           trailingBlankLines: g.removeTrailingBlankLines,
+          keepEnd: this.endRestored,
         });
         if (changes.length) slot.dispatchLocal({ changes, userEvent: "input.save" });
       }
@@ -841,6 +894,8 @@ export class DocumentManager {
   );
   readonly byPath = new Map<string, DocModel>();
   readonly byId = new Map<DocId, DocModel>();
+  /** Every model sharing a backend document; a file open under two path spellings has more than one. */
+  private readonly byDoc = new Map<DocId, Set<DocModel>>();
   private opening = new Map<string, Promise<DocModel>>();
   contributionsVersion = 0;
   private disposers: Array<() => void> = [];
@@ -862,9 +917,15 @@ export class DocumentManager {
   start() {
     this.disposers.push(
       this.workspaceHistory.start(),
-      this.backend.onPatched((e) => this.byId.get(e.doc)?.sync.remote(e)),
-      this.backend.onLanguage?.((e) => this.byId.get(e.doc)?.setLanguage(e.language, e.uiMode)) ?? (() => {}),
-      this.backend.onDirty((e) => this.byId.get(e.doc)?.onBackendDirty(e)),
+      this.backend.onPatched((e) => this.modelsOf(e.doc).forEach((m) => m.sync.remote(e))),
+      this.backend.onLanguage?.((e) => this.modelsOf(e.doc).forEach((m) => m.setLanguage(e.language, e.uiMode))) ??
+        (() => {}),
+      this.backend.onEncoding?.((e) =>
+        this.modelsOf(e.doc).forEach((m) =>
+          m.setMeta({ encoding: e.encoding, hasBom: e.hasBom, lineEnding: e.lineEnding }),
+        ),
+      ) ?? (() => {}),
+      this.backend.onDirty((e) => this.modelsOf(e.doc).forEach((m) => m.onBackendDirty(e))),
     );
     let prev = useEditorRegistry.getState().contributions;
     this.disposers.push(
@@ -880,10 +941,30 @@ export class DocumentManager {
 
   stop() {
     this.disposers.splice(0).forEach((d) => d());
+    this.byDoc.clear();
   }
 
   get(path: string): DocModel | undefined {
     return this.byPath.get(path);
+  }
+
+  private modelsOf(doc: DocId): DocModel[] {
+    const models = this.byDoc.get(doc);
+    return models ? [...models] : [];
+  }
+
+  private remember(model: DocModel) {
+    this.byId.set(model.doc, model);
+    const models = this.byDoc.get(model.doc) ?? new Set<DocModel>();
+    models.add(model);
+    this.byDoc.set(model.doc, models);
+  }
+
+  private forgetModel(model: DocModel) {
+    const models = this.byDoc.get(model.doc);
+    if (!models) return;
+    models.delete(model);
+    if (!models.size) this.byDoc.delete(model.doc);
   }
 
   /** Registers a backend document opened outside `acquire` (a minted untitled buffer). */
@@ -891,7 +972,7 @@ export class DocumentManager {
     const model = new DocModel(this, info);
     void model.loadLanguage();
     this.byPath.set(model.path, model);
-    this.byId.set(model.doc, model);
+    this.remember(model);
     _emitEditorEvent({ type: "docOpened", doc: model.doc, path: model.path, language: info.language });
     return model;
   }
@@ -912,7 +993,12 @@ export class DocumentManager {
   /** Opens (or returns the already open) document model for `path`. */
   acquire(path: string): Promise<DocModel> {
     const existing = this.byPath.get(path);
-    if (existing) return Promise.resolve(existing);
+    if (existing) {
+      // A reopened file reuses this model; the ranges it touched before say nothing about the
+      // text the new tab starts from, and only poison save-time whitespace trimming.
+      if (!existing.getMeta().dirty) existing.modified.clear();
+      return Promise.resolve(existing);
+    }
     let p = this.opening.get(path);
     if (!p) {
       p = (async () => {
@@ -940,7 +1026,7 @@ export class DocumentManager {
         // The first slot must include the lazy mode, not briefly render plain text.
         await model.loadLanguage();
         this.byPath.set(path, model);
-        this.byId.set(model.doc, model);
+        this.remember(model);
         _emitEditorEvent({ type: "docOpened", doc: model.doc, path, language: info.language });
         return model;
       })().finally(() => this.opening.delete(path));
@@ -995,6 +1081,7 @@ export class DocumentManager {
     model.dispose();
     this.byPath.delete(model.path);
     this.byId.delete(model.doc);
+    this.forgetModel(model);
     useDocMeta.setState((s) => {
       const next = { ...s };
       delete next[model.path];
@@ -1010,6 +1097,13 @@ export class DocumentManager {
 
   applySettings() {
     for (const m of this.byPath.values()) m.applySettings();
+  }
+
+  resetRenderedDocs() {
+    for (const model of this.byPath.values()) {
+      model.renderedDocsOverride = null;
+      model.applySettings();
+    }
   }
 
   /** Saves dirty documents; failures are notified, and an explicit Save All also rejects with them. */

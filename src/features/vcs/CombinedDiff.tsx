@@ -15,7 +15,14 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { defaultRangeExtractor, elementScroll, useVirtualizer, type Range } from "@tanstack/react-virtual";
+import {
+  defaultRangeExtractor,
+  elementScroll,
+  measureElement,
+  observeElementRect,
+  useVirtualizer,
+  type Range,
+} from "@tanstack/react-virtual";
 import clsx from "clsx";
 import { tx } from "@/platform/i18n";
 import { relativeDir, useProject } from "@/platform/project";
@@ -30,6 +37,8 @@ import { KIND_COLOR, KIND_LABEL, baseName, fileCount } from "./model";
 import { ownedStagedDocument } from "./stagedDocument";
 import styles from "./CombinedDiff.module.css";
 
+const NO_CHANGES = <T>No changes</T>;
+
 type Kind = "added" | "deleted" | "modified";
 
 /** What happened to the file: one side absent means added or deleted. */
@@ -40,6 +49,11 @@ export function blockKind(item: DiffData): Kind {
 
 /** Height of a block not measured yet: its header and a short diff. */
 const ESTIMATE = 200;
+/**
+ * The panel library puts `overflow: auto` on its content div. The file tree and the diff list
+ * scroll themselves; a sub-pixel overflow of the panel would add a second native scrollbar.
+ */
+const CLIP = { overflow: "hidden" } as const;
 
 /** A file of the view: `key` tells apart the same file shown twice (staged and unstaged, in two commits). */
 export interface CombinedDiffItem {
@@ -66,6 +80,7 @@ const Block = memo(function Block({
   heights,
   viewStates,
   entriesCache,
+  onFirstChangeShown,
 }: {
   entry: CombinedDiffItem;
   index: number;
@@ -80,6 +95,8 @@ const Block = memo(function Block({
   viewStates: Map<string, DiffViewState>;
   /** Git entries of the blocks, so a block back in view shows without asking Git again. */
   entriesCache: DiffEntriesCache;
+  /** Set on the block the diff opened at, until it has shown its first difference. */
+  onFirstChangeShown?: () => void;
 }) {
   const item = entry.data;
   // A block mounted collapsed creates its diff once expanded.
@@ -171,6 +188,7 @@ const Block = memo(function Block({
             input={input}
             documentOwner={combinedDiffDocumentOwner(tabKey, input.key)}
             viewState={viewState}
+            onFirstChangeShown={onFirstChangeShown}
             fit
           />
         </div>
@@ -183,7 +201,10 @@ export function CombinedDiffTab({ input }: { input: EditorInput }) {
   const data = input.data as CombinedDiffData;
   // A partially staged file is listed twice (staged and unstaged), so blocks go by diff, not path.
   const entries = useMemo(() => data.items.map((item) => ({ key: diffInput(item).key, data: item })), [data.items]);
-  const reveal = data.reveal ? entries.find((e) => e.data.path === data.reveal)?.key : undefined;
+  // The diff opened (`revealKey`) picks the staged or the unstaged block of a partially staged file.
+  const reveal =
+    entries.find((e) => e.key === data.revealKey)?.key ??
+    (data.reveal ? entries.find((e) => e.data.path === data.reveal)?.key : undefined);
   return (
     <CombinedDiffView
       items={entries}
@@ -209,7 +230,7 @@ export function CombinedDiffView({
   tabKey,
   reveal,
   handle,
-  empty = <T>No changes</T>,
+  empty = NO_CHANGES,
   onSeparateTabs,
   toolbarStart,
   toolbarEnd,
@@ -234,7 +255,14 @@ export function CombinedDiffView({
   const [heights] = useState(() => new Map<string, number>());
   const [viewStates] = useState(() => new Map<string, DiffViewState>());
   const [entriesCache] = useState<DiffEntriesCache>(() => new Map());
+  // IDEA's combined diff opens at the first difference of the file it was opened for.
+  const firstChange = useRef<string | null>(reveal ?? entries[0]?.key ?? null);
+  const firstChangeShown = useCallback(() => {
+    firstChange.current = null;
+  }, []);
   const keys = useMemo(() => entries.map((e) => e.key), [entries]);
+  // Each diff's own key, hashing its texts: worked out once, not on every scroll frame.
+  const diffKeys = useMemo(() => items.map((item) => diffInput(item).key), [items]);
 
   // Blocks that stay mounted when scrolled away: the one holding the keyboard focus, so typing still
   // reaches it, and with autosave off those with unsaved staged edits, which unmounting would save.
@@ -245,12 +273,12 @@ export function CombinedDiffView({
       const slot = scrollRef.current?.contains(active) ? active?.closest<HTMLElement>("[data-index]") : null;
       if (slot) shown.add(Number(slot.dataset.index));
       if (useProject.getState().settings?.files?.autoSave === false)
-        items.forEach((item, index) => {
-          if (ownedStagedDocument(combinedDiffDocumentOwner(tabKey, diffInput(item).key))?.dirty) shown.add(index);
+        diffKeys.forEach((key, index) => {
+          if (ownedStagedDocument(combinedDiffDocumentOwner(tabKey, key))?.dirty) shown.add(index);
         });
       return [...shown].sort((a, b) => a - b);
     },
-    [items, tabKey],
+    [diffKeys, tabKey],
   );
   const virtualizer = useVirtualizer({
     count: items.length,
@@ -259,6 +287,16 @@ export function CombinedDiffView({
     estimateSize: () => ESTIMATE,
     overscan: 4,
     rangeExtractor,
+    // A view with no height (hidden behind a maximized tool window) makes the library render nothing,
+    // skipping `rangeExtractor`: report at least 1 px so the focused and unsaved blocks stay mounted.
+    observeElementRect: (instance, cb) =>
+      observeElementRect(instance, (rect) => cb({ ...rect, height: Math.max(rect.height, 1) })),
+    // While the view is hidden its blocks are 0 px tall: recording that would collapse every block onto
+    // one offset and mount them all. Keep the last known size (or the estimate) instead.
+    measureElement: (node, entry, instance) =>
+      measureElement(node, entry, instance) ||
+      instance.itemSizeCache.get(keys[instance.indexFromElement(node)]!) ||
+      ESTIMATE,
     // A correction for a block above moves the view by its delta from wherever it is now: a `scrollTo`
     // (the library's offset plus the delta) can drop wheel scrolling still in flight in WebKit.
     scrollToFn: (offset, options, instance) => {
@@ -335,6 +373,7 @@ export function CombinedDiffView({
                 heights={heights}
                 viewStates={viewStates}
                 entriesCache={entriesCache}
+                onFirstChangeShown={firstChange.current === key ? firstChangeShown : undefined}
               />
             </div>
           ))}
@@ -391,11 +430,18 @@ export function CombinedDiffView({
       </div>
       {files ? (
         <SplitGroup orientation="horizontal" storageKey={files.storageKey} className={styles.split}>
-          <SplitPanel id="combined-files" defaultSize={240} minSize={160} maxSize="50%" className={styles.files}>
+          <SplitPanel
+            id="combined-files"
+            defaultSize={240}
+            minSize={160}
+            maxSize="50%"
+            className={styles.files}
+            style={CLIP}
+          >
             {files.content}
           </SplitPanel>
           <SplitHandle aria-label={files.label} />
-          <SplitPanel id="combined-diffs" minSize={240} className={styles.diffs}>
+          <SplitPanel id="combined-diffs" minSize={240} className={styles.diffs} style={CLIP}>
             {scroller}
           </SplitPanel>
         </SplitGroup>

@@ -1,6 +1,7 @@
 /** Editor-side styling for LSP features (CodeMirror theme; tokens only). */
 import { EditorView } from "@codemirror/view";
 import {
+  FULL_ROW_PADDING,
   inlineBackground,
   inlineFramedFallback,
   inlineFramedModern,
@@ -33,7 +34,7 @@ const completionRowMetrics = {
 const markdown = {
   ".cm-lsp-markdown": {
     fontFamily: "var(--font-ui)",
-    fontSize: "var(--fs-ui)",
+    fontSize: "calc(var(--fs-ui) + var(--documentation-font-zoom, 0px))",
     lineHeight: "1.55",
     color: "var(--fg-strong)",
     overflowWrap: "anywhere",
@@ -44,7 +45,7 @@ const markdown = {
   ".cm-lsp-markdown p, .cm-lsp-markdown ul, .cm-lsp-markdown ol": { margin: "6px 0" },
   ".cm-lsp-markdown ul, .cm-lsp-markdown ol": { paddingLeft: "18px" },
   ".cm-lsp-markdown h1, .cm-lsp-markdown h2, .cm-lsp-markdown h3, .cm-lsp-markdown h4": {
-    fontSize: "var(--fs-ui)",
+    fontSize: "calc(var(--fs-ui) + var(--documentation-font-zoom, 0px))",
     fontWeight: "600",
     color: "var(--fg-strong)",
     margin: "8px 0 4px",
@@ -55,13 +56,13 @@ const markdown = {
   ".cm-lsp-markdown code": {
     fontFamily: "var(--openidea-editor-font, var(--font-mono))",
     fontWeight: "var(--fw-code, 400)",
-    fontSize: "var(--fs-small)",
+    fontSize: "calc(var(--fs-small) + var(--documentation-font-zoom, 0px))",
     color: "var(--fg-emphasis)",
   },
   ".cm-lsp-markdown pre, .cm-lsp-code": {
     fontFamily: "var(--openidea-editor-font, var(--font-mono))",
     fontWeight: "var(--fw-code, 400)",
-    fontSize: "var(--fs-ui)",
+    fontSize: "calc(var(--fs-ui) + var(--documentation-font-zoom, 0px))",
     lineHeight: "1.5",
     margin: "6px 0",
     whiteSpace: "pre-wrap",
@@ -189,6 +190,16 @@ export const lspTheme = EditorView.theme({
     alignItems: "center",
     justifyContent: "center",
   },
+  // A color custom property's value (`var(--…)` completion), sized like the gutter's color swatch.
+  ".cm-lsp-completion .cm-lsp-swatch::before": {
+    content: '""',
+    width: "12px",
+    height: "12px",
+    boxSizing: "border-box",
+    border: "1px solid var(--border-strong)",
+    borderRadius: "var(--radius-small)",
+    background: "var(--swatch)",
+  },
   ".cm-lsp-completion .cm-completionLabel": {
     flex: "none",
     maxWidth:
@@ -264,7 +275,6 @@ export const lspTheme = EditorView.theme({
     background: "none",
     color: "var(--fg-subtle)",
     font: "inherit",
-    cursor: "pointer",
   },
   ".cm-lsp-completion-sort:hover": { color: "var(--fg)" },
   '.cm-lsp-completion-sort[aria-pressed="true"]': { color: "var(--link)" },
@@ -419,6 +429,9 @@ export const lspTheme = EditorView.theme({
     WebkitTextFillColor: "currentcolor",
     textDecoration: "underline",
     textUnderlineOffset: "2px",
+    // The pointer cursor only applies over the mark's box: grow the box to the row so the
+    // gap above and below the font hovers (and clicks, via posAtCoords) as the link too.
+    paddingBlock: FULL_ROW_PADDING,
     cursor: "pointer",
   },
   ".cm-lsp-occurrence, .cm-lsp-occurrence-tail": {
@@ -519,7 +532,6 @@ export const lspTheme = EditorView.theme({
     whiteSpace: "nowrap",
     overflow: "hidden",
     textOverflow: "ellipsis",
-    cursor: "pointer",
   },
   ".cm-lsp-inplace-suggestions button:hover": { backgroundColor: "var(--bg-hover)" },
   '.cm-lsp-inplace-suggestions button[aria-current="true"]': {
@@ -615,6 +627,11 @@ export const lspTheme = EditorView.theme({
   ".cm-sem-js-interface": inheritedStyle("javascript-interface", "type"),
   ".cm-sem-js-type-alias": inheritedStyle("javascript-type-alias", "type"),
   ".cm-sem-js-type-parameter": inheritedStyle("javascript-type-parameter", "type"),
+  // IntelliJ's Java Interface / Abstract class / Enum / Type parameter: unset, they keep the type colour.
+  ".cm-sem-java-interface": inheritedStyle("java-interface", "type"),
+  ".cm-sem-java-abstract-class": inheritedStyle("java-abstract-class", "type"),
+  ".cm-sem-java-enum": inheritedStyle("java-enum", "type"),
+  ".cm-sem-java-type-parameter": inheritedStyle("java-type-parameter", "type"),
   // IDEA colours declarations, calls stay (nearly) plain text.
   ".cm-sem-function": semanticStyle("function-call", "function"),
   // Keep role selectors at one class so static/deprecated modifiers can override their styles.

@@ -109,6 +109,7 @@ import {
 import { SHOW_THREE_SIDE_DIFF } from "./stagingVersions";
 import { addToChangelist, commitFiles } from "./changelistsUi";
 import { acceptConflictSide, canRevertResolved } from "./conflictsUi";
+import { setCommitDialogSelection } from "./commitDialogSelection";
 import {
   messageHistory,
   pendingFixup,
@@ -143,6 +144,7 @@ import { KIND_COLOR, KIND_LABEL, fileCount, stripSlash } from "./model";
 import { call, commands } from "@/platform/ipc";
 import type { FileStatus } from "@/bindings";
 import { OperationBanner } from "./operations";
+import { UnavailableReposBanner } from "./UnavailableReposBanner";
 import { runOp } from "./ops";
 import { ShelfPanel, loadShelves, useShelf } from "./shelf";
 import { existsOnDisk, refreshNow, useVcs } from "./store";
@@ -508,6 +510,8 @@ export function nodeMenu(
         ]
       : []),
   ];
+  // Group By Staging State hides the lists, but its files still belong to one (#6422).
+  const inChangelist = !staging && nodes.some((n) => n.changelist || n.group === "staged" || n.group === "unstaged");
   // The staging menu operates on the index. A change list can commit or move individual files.
   const primary: MenuItem[] = staging
     ? [...stageActions, stash, ...rollback, ...fileActions]
@@ -519,7 +523,8 @@ export function nodeMenu(
           run: () => commitFiles(paths),
         },
         ...rollback,
-        ...(nodes.some((n) => n.changelist)
+        // Group By Staging State hides the lists, but its files still belong to one, as in IDEA (#6422).
+        ...(inChangelist
           ? [
               {
                 kind: "action" as const,
@@ -589,6 +594,7 @@ export function nodeMenu(
     { label: "Copy File Name", icon: "copy", run: () => copyChangePaths(nodes, "name") },
     ...(staging ? [] : [{ kind: "separator" as const }, ...fileActions, ...stageActions]),
     { kind: "separator" },
+    ...(inChangelist ? [{ kind: "action" as const, action: "vcs.changelist.new" }] : []),
     ...(canExportPatch ? [{ kind: "action" as const, action: "vcs.createPatch", arg: patchSelection }] : []),
     ...(canExportPatch ? [{ kind: "action" as const, action: "vcs.copyPatch", arg: patchSelection }] : []),
     { kind: "action", action: "vcs.shelve", arg: paths },
@@ -825,8 +831,17 @@ export function ChangesTree({ mode, amended }: { mode: "commit" | "local" | "dia
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const treeRef = useRef<TreeHandle>(null);
   const viewRef = useRef<HTMLButtonElement>(null);
+  // The modal dialog's tree publishes its own selection; the shared store may hold
+  // the Git window's Local Changes selection instead. Mounted = empty, unmounted = null.
+  const dialogMode = mode === "dialog";
+  useLayoutEffect(() => {
+    if (!dialogMode) return;
+    setCommitDialogSelection({ paths: [], keys: [] });
+    return () => setCommitDialogSelection(null);
+  }, [dialogMode]);
 
   const repos = useVcs((s) => s.roots);
+  const unavailableRoots = useVcs((s) => s.unavailableRoots);
   const heads = useVcs((s) => s.heads);
   const projectRoot = useProject((s) => s.project?.root ?? null);
   const projectRoots = useEffectiveRoots();
@@ -1074,6 +1089,7 @@ export function ChangesTree({ mode, amended }: { mode: "commit" | "local" | "dia
         </div>
       </div>
       {mode !== "dialog" && <OperationBanner />}
+      {mode !== "dialog" && <UnavailableReposBanner />}
       {ignored?.failed && (
         <span role="status" className={styles.empty}>
           <T>Could not load ignored files</T>
@@ -1132,6 +1148,7 @@ export function ChangesTree({ mode, amended }: { mode: "commit" | "local" | "dia
       >
         <Tree<ChangeNode>
           handleRef={treeRef}
+          horizontalScroll
           roots={roots}
           getKey={(n) => n.key}
           getLabel={nodeText}
@@ -1154,12 +1171,14 @@ export function ChangesTree({ mode, amended }: { mode: "commit" | "local" | "dia
           onSelectionChange={(sel) => {
             setSelected(sel);
             const nodes = [...sel].map((k) => byKey.get(k)).filter((n): n is ChangeNode => !!n);
+            const paths = filesOf(nodes.filter((n) => n.group !== "ignored")).map((f) => f.path);
             useCommit.setState({
-              selection: filesOf(nodes.filter((n) => n.group !== "ignored")).map((f) => f.path),
+              selection: paths,
               selectionKeys: [...sel],
               unstagedSelection: unstagedSelection(nodes).map((file) => file.path),
               selectedList: nodes.find((n) => n.changelist)?.changelist ?? null,
             });
+            if (dialogMode) setCommitDialogSelection({ paths, keys: [...sel] });
             followSelection(nodes);
           }}
           onActivate={(n) => openNode(n, roots, mode === "dialog")}
@@ -1193,7 +1212,13 @@ export function ChangesTree({ mode, amended }: { mode: "commit" | "local" | "dia
           aria-label="Changes"
           empty={
             <span className={styles.empty}>
-              <T>No local changes</T>
+              <T>
+                {repos.length === 0 && unavailableRoots.length > 0
+                  ? unavailableRoots.length > 1
+                    ? "Repositories are unavailable"
+                    : "Repository is unavailable"
+                  : "No local changes"}
+              </T>
             </span>
           }
           renderNode={(n, st) => {
@@ -1215,10 +1240,12 @@ export function ChangesTree({ mode, amended }: { mode: "commit" | "local" | "dia
               </span>
             );
             // Pointer-driven (HTML5 drag and drop never reaches the Tauri webview):
-            // file, folder and change-list rows drag (unversioned ones onto a
-            // changelist, which adds them to Git); any changelist takes dropped
-            // files into it. Dragging a change-list header moves all its files,
-            // as in PyCharm's Commit view.
+            // file, folder, change-list and Unversioned Files rows drag
+            // (unversioned ones onto a changelist, which adds them to Git); any
+            // changelist takes dropped files into it. Dragging a change-list
+            // header moves all its files, and dragging the Unversioned Files
+            // header adds all of them to Git and into the list, as in PyCharm's
+            // Commit view.
             const list = n.changelist;
             const dnd = {
               ...(list !== undefined && {
@@ -1235,7 +1262,7 @@ export function ChangesTree({ mode, amended }: { mode: "commit" | "local" | "dia
                       })
                     : undefined,
               }),
-              ...((n.type !== "group" || list !== undefined) &&
+              ...((n.type !== "group" || list !== undefined || n.group === "unversioned") &&
                 n.group !== "ignored" &&
                 n.files.length > 0 && {
                   onPointerDown: (e: PointerEvent<HTMLSpanElement>) => {
@@ -1407,8 +1434,9 @@ export function useCommitRunner(included: number, onCommitted?: () => void): Com
   const scope = useStagedRepositoryScope();
   const excluded = useCommit((s) => s.excludedStagedRepos);
   const hasRepository = !scope || [...scope].some((repo) => !excluded.has(repo));
+  const hasAvailableRepo = useVcs((s) => s.roots.length > 0 || s.unavailableRoots.length === 0);
   const run = async (push: boolean, rebaseFixup = false) => {
-    if (useCommit.getState().operation || useCommitAi.getState().request !== null) return;
+    if (!hasAvailableRepo || useCommit.getState().operation || useCommitAi.getState().request !== null) return;
     const fixup = rebaseFixup ? pendingFixup(useCommit.getState().message, useCommit.getState().fixupTarget) : null;
     const committed = await commitChanges(() => setEmptyError(true), { requireSyncChecks: push || rebaseFixup });
     if (!committed) return;
@@ -1419,7 +1447,8 @@ export function useCommitRunner(included: number, onCommitted?: () => void): Com
   return {
     emptyError,
     clearEmptyError: () => setEmptyError(false),
-    canCommit: hasRepository && (included > 0 || amend || merging) && !busy && !loadingAmend && !generating,
+    canCommit:
+      hasAvailableRepo && hasRepository && (included > 0 || amend || merging) && !busy && !loadingAmend && !generating,
     run,
   };
 }
@@ -1445,6 +1474,7 @@ export function CommitMessageField({
   const historyTick = useCommit((s) => s.historyTick);
   const { emptyError } = runner;
   const amendRoot = useVcs((s) => (s.roots.length === 1 ? s.roots[0] : null));
+  const hasAvailableRepo = useVcs((s) => s.roots.length > 0 || s.unavailableRoots.length === 0);
 
   useEffect(() => {
     if (amend && !canAmend) void setAmend(false);
@@ -1478,7 +1508,12 @@ export function CommitMessageField({
   return (
     <>
       <div className={styles.commitBar}>
-        <Checkbox checked={amend && canAmend} disabled={!canAmend} onChange={(v) => void setAmend(v)} label="Amend" />
+        <Checkbox
+          checked={amend && canAmend}
+          disabled={!canAmend || !hasAvailableRepo}
+          onChange={(v) => void setAmend(v)}
+          label="Amend"
+        />
         {chooseAmendTarget && amendRoot && <AmendTargetMenu root={amendRoot} />}
         <IconButton
           icon="history"
@@ -1549,7 +1584,7 @@ export function CommitMessageField({
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
-            void runner.run(e.altKey);
+            if (runner.canCommit) void runner.run(e.altKey);
           } else if (e.key === "Escape") {
             e.currentTarget.blur();
           }

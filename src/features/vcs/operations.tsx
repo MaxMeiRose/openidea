@@ -58,7 +58,7 @@ import {
 import styles from "./common.module.css";
 import resetStyles from "./ResetDialog.module.css";
 import tagStyles from "./TagDialog.module.css";
-import { ComparisonTree } from "./ComparisonTree";
+import { ComparisonTree, chainedDiff } from "./ComparisonTree";
 import { showWorktreeComparison } from "./compareTool";
 import { buildFileTree, type FileTreeNode } from "./fileTree";
 import { tx, txPart } from "@/platform/i18n";
@@ -1275,14 +1275,17 @@ export function ChangesBetweenDialog({
   useEffect(() => {
     if (native) onCaption?.(caption);
   }, [native, onCaption, caption]);
-  const showDiff = () => {
-    if (!current) return;
-    if (onShowDiff) onShowDiff(diffFor(current));
+  const showFileDiff = (file: ComparisonFile) => {
+    const data = chainedDiff(tree, file, diffFor) ?? diffFor(file);
+    if (onShowDiff) onShowDiff(data);
     else {
-      void openVcsDiff(diffFor(current));
+      void openVcsDiff(data);
       // A diff window opens on top of this list (#1863); an editor tab would sit behind it.
       if (!vcsDiffInFront()) onClose();
     }
+  };
+  const showDiff = () => {
+    if (current) showFileDiff(current);
   };
   const contents = (
     <>
@@ -1330,6 +1333,7 @@ export function ChangesBetweenDialog({
           ariaLabel="Changed files"
           inlineDiff={!listOnly}
           openOnActivate={listOnly}
+          onShowDiff={showFileDiff}
           renderDetails={(n) =>
             n.file ? (
               <>
