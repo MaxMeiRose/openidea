@@ -25,6 +25,7 @@ on:
       - "src/features/debugger/**"
       - "src/features/build/**"
       - "src/features/build-tools/**"
+      - "src/features/services/tree.ts"
       - "src/platform/**"
       - "src/workbench/**"
       - "src/ui/**"
