@@ -6702,6 +6702,15 @@ async fn a_stale_extension_answer_marks_the_references() {
         h.mgr.references_streaming(doc, Pos::new(0, 5), true, false, true, Default::default(), None).await.unwrap();
     assert!(refs.stale, "the extension's stale answer must reach the client");
     assert_eq!(refs.locations.len(), 1);
+
+    grep_candidates(&h);
+    let partials = Mutex::new(Vec::new());
+    let record = |refs: References| partials.lock().push(refs.stale);
+    h.mgr
+        .references_streaming(doc, Pos::new(0, 5), true, true, false, Default::default(), Some(&record))
+        .await
+        .unwrap();
+    assert_eq!(partials.into_inner().first(), Some(&true));
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn scoped_java_usages_search_the_sources_unless_libraries_are_asked_for() {

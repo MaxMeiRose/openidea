@@ -148,7 +148,7 @@ impl Repo {
         }
         // A new format without a new key: the old key belongs to the other format.
         if edit.format.as_deref().is_some_and(|format| format != current) && edit.key.is_none() {
-            let path = staged.path().to_str().ok_or_else(|| IdeError::invalid("non-UTF-8 Git config path"))?;
+            let path = staged.to_str().ok_or_else(|| IdeError::invalid("non-UTF-8 Git config path"))?;
             let args = ["config", "--file", path, "--unset-all", "user.signingkey"];
             let out = cli::run_cancellable_raw(self.root(), &args, &CancellationToken::default())?;
             // 5: the key was not set in this file.

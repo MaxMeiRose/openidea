@@ -2315,6 +2315,7 @@ impl LspManager {
                                 classified: first.clone(),
                                 incomplete: None,
                                 libraries_skipped: false,
+                                stale: stale.load(std::sync::atomic::Ordering::Relaxed),
                             });
                         }
                     };
