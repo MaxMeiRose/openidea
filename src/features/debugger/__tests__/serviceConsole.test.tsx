@@ -112,6 +112,9 @@ it("opens source links from both Services and the interactive Debug console usin
   expect(openTarget).toHaveBeenCalledWith(
     { path: "./cmd/main.go", line: 17, col: 4, resolve: "path" },
     "/workspace/go",
+    true,
+    undefined,
+    null,
   );
 });
 
@@ -126,7 +129,13 @@ it("recognizes links across ANSI spans and throughout long log lines", () => {
   const links = screen.getAllByRole("link");
   expect(links.map((link) => link.textContent).join("")).toBe("/project/main.go:23/project/other.go:45");
   fireEvent.click(links[0]!);
-  expect(openTarget).toHaveBeenCalledWith({ path: "/project/main.go", line: 23, resolve: "path" }, "/");
+  expect(openTarget).toHaveBeenCalledWith(
+    { path: "/project/main.go", line: 23, col: undefined, resolve: "path" },
+    "/",
+    true,
+    undefined,
+    null,
+  );
 });
 
 it("opens URLs from Debug output", () => {

@@ -634,8 +634,8 @@ function ResponseView({ id }: { id: string }) {
             {tab === "headers" && (
               <table className={styles.headers}>
                 <tbody>
-                  {response?.headers.map(([key, value], index) => (
-                    <tr key={index}>
+                  {response?.headers.map(([key, value]) => (
+                    <tr key={`${key}: ${value}`}>
                       <th>{key}</th>
                       <td>{value}</td>
                     </tr>

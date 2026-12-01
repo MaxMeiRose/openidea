@@ -95,7 +95,7 @@ export function ArgumentsEditor({
             }
             const label = `Argument ${parameter.name}`;
             return (
-              <div className={styles.parameter} key={`${index}:${parameter.name}`}>
+              <div className={styles.parameter} key={`${parameter.name}:${parameter.type}`}>
                 <div className={styles.parameterHeading}>
                   <span>{parameter.name}</span>
                   <code>{parameter.type}</code>

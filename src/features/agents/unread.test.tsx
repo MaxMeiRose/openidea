@@ -499,7 +499,9 @@ describe("docking a conversation in the tool window", () => {
     try {
       useAgents.setState({ sessionLocation: "editor", docked: null, dockedTabs: [], homeOpen: false });
       render(<AgentsView />);
-      fireEvent.mouseDown(screen.getByText("two"), { button: 0 });
+      const item = screen.getByText("two");
+      fireEvent.mouseDown(item, { button: 0 });
+      fireEvent.click(item, { button: 0 });
       expect(useAgents.getState().sessionLocation).toBe("toolWindow");
       expect(useAgents.getState().docked).toBe("two");
       expect(backend.openInput).not.toHaveBeenCalled();

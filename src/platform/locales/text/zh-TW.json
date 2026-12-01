@@ -790,7 +790,7 @@
   "Add Maven Projects": "新增 Maven 專案",
   "Choose one or more pom.xml files inside or outside the opened project. The opened folder stays the project root.": "選擇開啟專案之內或之外的一個或多個 pom.xml。開啟的資料夾仍是專案根。",
   "Import Module from Existing Sources": "匯入已有模組",
-  "Choose a module directory. A pom.xml is linked as a Maven project and a Gradle settings or build script as a Gradle build; a folder with neither is attached as another root. The opened folder stays the project root, and no build file is edited.": "選擇模組目錄。有 pom.xml 時作為 Maven 專案連結，有 Gradle settings 或建置指令碼時作為 Gradle 建置連結；兩者都沒有的資料夾作為另一個根附加。開啟的資料夾仍是專案根目錄，不會修改任何建置檔案。",
+  "Choose a module directory. A pom.xml is linked as a Maven project and a Gradle settings or build script as a Gradle build; a folder with neither is attached as another root. In a window with several projects, the directory is attached as another project. The opened folder stays the project root, and no build file is edited.": "選擇模組目錄。有 pom.xml 時作為 Maven 專案連結，有 Gradle settings 或建置指令碼時作為 Gradle 建置連結；兩者都沒有的資料夾作為另一個根附加。在有多個專案的視窗中，該目錄會作為另一個專案附加。開啟的資料夾仍是專案根目錄，不會修改任何建置檔案。",
   "Some Maven projects were not added": "部分 Maven 專案未能新增",
   "These files are not named pom.xml, so they were not added: {join}{more}": "這些檔案不叫 pom.xml，因此未新增：{join}{more}",
   "Unlink Maven Projects": "取消連結 Maven 專案",
@@ -9549,5 +9549,6 @@
   "A library with this name already exists.": "已存在同名的庫。",
   "GitHub CLI has multiple signed-in accounts. If Git uses gh for HTTPS credentials, {effectiveAccount} may not have access. Check the remote URL or choose an account with access in GitHub settings, then retry.": "GitHub CLI 登入了多個帳號。如果 Git 透過 gh 取得 HTTPS 憑證，{effectiveAccount} 可能沒有存取權限。請檢查遠端 URL，或在 GitHub 設定中選擇有權限的帳號後重試。",
   "GitHub CLI has multiple signed-in accounts. If Git uses gh for HTTPS credentials, check the remote URL or choose an account with access in GitHub settings, then retry.": "GitHub CLI 登入了多個帳號。如果 Git 透過 gh 取得 HTTPS 憑證，請檢查遠端 URL，或在 GitHub 設定中選擇有權限的帳號後重試。",
-  "GitHub Settings": "GitHub 設定"
+  "GitHub Settings": "GitHub 設定",
+  "Search sessions": "搜尋工作階段"
 }

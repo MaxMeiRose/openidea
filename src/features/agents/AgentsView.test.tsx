@@ -250,7 +250,14 @@ describe("Agents docked view", () => {
     useAgents.setState({
       docked: "one",
       external: [
-        { provider: "codex", sessionId: "terminal-session", title: "Terminal work", cwd: "/project", updatedMs: 0 },
+        {
+          provider: "codex",
+          sessionId: "terminal-session",
+          title: "Terminal work",
+          cwd: "/project",
+          updatedMs: 0,
+          inUse: false,
+        },
       ],
     });
     setup();
@@ -876,7 +883,7 @@ describe("Agents pinned and grouped tasks", () => {
 
   it("disables row reordering while searching", () => {
     setup();
-    fireEvent.change(screen.getByLabelText("Search tasks"), { target: { value: "o" } });
+    fireEvent.change(screen.getByLabelText("Search sessions"), { target: { value: "o" } });
     const oneRow = document.querySelector('[data-tree-key="one"]')!;
     const indicator = dropOnRow(oneRow, TASK_DRAG, "two", "before");
     expect(indicator).not.toContain(styles.dropBefore);

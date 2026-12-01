@@ -137,5 +137,6 @@ it.skipIf(!PYTHON)("exits on SIGTERM itself, also as a container's PID 1, which 
     timeout: 4000,
   });
   expect(result.signal).toBeNull();
-  expect(result.status).toBe(143);
+  // Unix: 128+SIGTERM (143). Windows reports the signal number as the exit status (15).
+  expect(result.status).toBe(process.platform === "win32" ? 15 : 143);
 });

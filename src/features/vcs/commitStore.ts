@@ -425,7 +425,8 @@ function amendRootFor(plan: ReturnType<typeof currentPlan>): string | null {
 export async function setAmend(on: boolean, target: EarlierAmend | null = null) {
   const { root: project } = useVcs.getState();
   const plan = currentPlan();
-  if (on && !plan.included.length) return;
+  // Preview is unambiguous when exactly one included repository has files (C).
+  // Messages still load from every included repository when there are several (A #6149).
   const previewRoot = amendRootFor(plan);
   if (on && target && previewRoot !== target.root) return;
   const request = ++amendRequest;
@@ -459,7 +460,6 @@ export async function setAmend(on: boolean, target: EarlierAmend | null = null) 
     if (data) scheduleDraft();
     return;
   }
-  if (!previewRoot) return;
   const current = () =>
     request === amendRequest &&
     useCommit.getState().amend &&

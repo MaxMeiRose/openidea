@@ -406,6 +406,34 @@ function ownSession(id: DebugSessionId, event: DebugEvent): DebugSession | null 
     useDebug.setState({ active: id });
     publishContext();
   }
+  if (event.kind === "started" && event.parent == null) {
+    const current = useDebug.getState();
+    const prep = Object.values(current.sessions).find(
+      (sess) => sess.id !== id && sess.id < 0 && (rc ? sess.runConfig === rc : sess.name === event.name),
+    );
+    if (prep) {
+      flushConsoleOutput();
+      useDebug.setState((cur) => {
+        const sessions = { ...cur.sessions };
+        const consoles = { ...cur.console };
+        consoles[id] = [...(consoles[prep.id] ?? []), ...(consoles[id] ?? [])];
+        delete consoles[prep.id];
+        delete sessions[prep.id];
+        ansiStreams.delete(prep.id);
+        const live = sessions[id];
+        if (live) {
+          sessions[id] = {
+            ...live,
+            startedAt: prep.startedAt ?? live.startedAt,
+            pinned: live.pinned ?? prep.pinned,
+            tabOrder: live.tabOrder ?? prep.tabOrder,
+          };
+        }
+        return { sessions, console: consoles, active: cur.active === prep.id ? id : cur.active };
+      });
+      publishContext();
+    }
+  }
   if (waiting.runConfig) appendConsole(id, "system", `${remoteWaitingNote(rc, false, true)}\n`);
   return s;
 }
@@ -971,7 +999,10 @@ export async function startPreparedSession(
   const controller = new AbortController();
   preparations.set(id, controller);
   // The new tab takes the place of a finished one while its build runs, not once the adapter starts.
-  const reused = replaceFinished(config.name, config.id);
+  const reused = replaceFinished(config.name, config.id, true);
+  if (reused.session != null) flushConsoleOutput();
+  const priorConsole = reused.session != null ? [...(useDebug.getState().console[reused.session] ?? [])] : [];
+  const priorDropped = reused.session != null ? (useDebug.getState().consoleDropped[reused.session] ?? 0) : 0;
   useDebug.setState((s) => ({
     sessions: {
       ...s.sessions,
@@ -984,10 +1015,11 @@ export async function startPreparedSession(
         inPlace: options.show === false,
       }),
     },
-    console: { ...s.console, [id]: [] },
-    consoleDropped: { ...s.consoleDropped, [id]: 0 },
+    console: { ...s.console, [id]: priorConsole },
+    consoleDropped: { ...s.consoleDropped, [id]: priorDropped },
     active: id,
   }));
+  if (reused.session != null) takeReplacement(reused);
   publishContext();
   try {
     if (options.show !== false && workflowSettings().run.showOnStart && !revealRunConsole(config))

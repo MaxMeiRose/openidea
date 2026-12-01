@@ -75,10 +75,9 @@ beforeEach(async () => {
 });
 
 describe("Amend inclusion", () => {
-  it("requires an included file before enabling Amend", async () => {
+  it("enables Amend without a message when nothing is included", async () => {
     await setAmend(true);
-    expect(useCommit.getState().amend).toBe(false);
-    expect(useCommit.getState().message).toBe("Ordinary draft");
+    expect(useCommit.getState()).toMatchObject({ amend: true, message: "Ordinary draft" });
     expect(log).not.toHaveBeenCalled();
   });
 
@@ -110,14 +109,19 @@ describe("Amend inclusion", () => {
     expect(log).toHaveBeenCalledWith(b, expect.anything());
   });
 
-  it("preserves selected repositories and the draft when several repositories are checked", async () => {
+  it("preserves selected repositories and joins their last messages when several are checked", async () => {
     const checks = checksFor(tracked, other);
     useCommit.setState({ checks });
     await setAmend(true);
-    expect(useCommit.getState()).toMatchObject({ amend: true, message: "Ordinary draft", amendPreview: null });
+    expect(useCommit.getState()).toMatchObject({
+      amend: true,
+      message: "Previous B commit\nPrevious A commit",
+      amendPreview: null,
+    });
     expect(useCommit.getState().checks).toBe(checks);
     expect(new Set(currentPlan().repositories)).toEqual(new Set([a, b]));
-    expect(log).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledWith(a, expect.objectContaining({ branch: "HEAD", limit: 1 }));
+    expect(log).toHaveBeenCalledWith(b, expect.objectContaining({ branch: "HEAD", limit: 1 }));
   });
 
   it("preserves manual file exclusions when Amend is disabled", async () => {
@@ -205,14 +209,20 @@ describe("Amend inclusion", () => {
     }
   });
 
-  it("restores the shared draft when files from a second repository are included", async () => {
+  it("joins last messages when files from a second repository are included", async () => {
     const dispose = installCommitMessages();
     try {
       useCommit.setState({ checks: checksFor(other) });
       await setAmend(true);
       const checks = checksFor(tracked, other);
       useCommit.setState({ checks });
-      expect(useCommit.getState()).toMatchObject({ amend: true, message: "Ordinary draft", amendPreview: null });
+      await vi.waitFor(() =>
+        expect(useCommit.getState()).toMatchObject({
+          amend: true,
+          message: "Previous B commit\nPrevious A commit",
+          amendPreview: null,
+        }),
+      );
       expect(useCommit.getState().checks).toBe(checks);
       expect(new Set(currentPlan().repositories)).toEqual(new Set([a, b]));
     } finally {

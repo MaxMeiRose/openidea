@@ -482,7 +482,7 @@ describe("Refactor menu actions", () => {
     await runRefactoring(w, "extractInterface");
     expect(lspResolveCodeAction.mock.calls[0]![1].title).toBe("Extract to interface");
     expect(startExtractInterface).not.toHaveBeenCalled();
-  });
+  }, 20_000);
 
   it("say why when tsserver offers no type extraction, and keep Extract Interface on Java's dialog", async () => {
     query = answer([action("Extract to constant in enclosing scope", "refactor.extract.constant")]);

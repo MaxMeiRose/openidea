@@ -80,20 +80,23 @@ import { executeAction } from "@/platform/actions";
 import { openLayer, trapTab } from "@/ui/popupState";
 
 export function AgentsHeaderActions() {
+  const inline = useAgents((s) => s.docked !== null || s.homeOpen);
   const open = useAgents((s) => s.sessionsOpen || (!s.docked && !s.homeOpen));
   const waiting = useAgents((s) => [...s.tasks.values()].some((task) => task.status === "needsInput"));
   return (
     <>
-      <IconButton
-        icon="history"
-        title="Agent sessions"
-        size="small"
-        className={styles.historyAction}
-        data-attention={waiting || undefined}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        onClick={() => useAgents.setState((s) => ({ sessionsOpen: !s.sessionsOpen }))}
-      />
+      {!inline && (
+        <IconButton
+          icon="history"
+          title="Agent sessions"
+          size="small"
+          className={styles.historyAction}
+          data-attention={waiting || undefined}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          onClick={() => useAgents.setState((s) => ({ sessionsOpen: !s.sessionsOpen }))}
+        />
+      )}
       <IconButton icon="plus" action="agents.newTask" size="small" />
       <IconButton icon="settings" action="agents.mcpServers" size="small" />
     </>
@@ -174,7 +177,7 @@ const payloadInput = (payload: string): EditorInput | null => {
   }
 };
 
-function TaskStatusIcon({ task }: { task: AgentTask }) {
+export function TaskStatusIcon({ task }: { task: AgentTask }) {
   if (isWaitingForNetwork(task)) {
     return <Icon name="clock" size={13} className={styles.interrupted} label="Waiting for network" />;
   }
@@ -508,7 +511,10 @@ export function AgentsView() {
   // shortcuts (Delete) still act on the selection; Enter and double-click focus the session.
   const previewTask = (task: string) => {
     if (inline) showTask(task);
-    else void executeAction("agents.openTask", { task, focus: false });
+    else {
+      if (useAgents.getState().sessionLocation !== "toolWindow") setSessionLocation("toolWindow");
+      void executeAction("agents.openTask", { task, focus: false });
+    }
   };
   const dragTask = (e: ReactPointerEvent<HTMLElement>, task: string, source: HTMLElement = e.currentTarget) => {
     suppressClickRef.current = false;

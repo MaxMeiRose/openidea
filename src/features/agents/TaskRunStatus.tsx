@@ -19,9 +19,7 @@ export function TaskRunStatus({ task, entries }: { task: AgentTask; entries: Age
       aria-atomic="true"
       title={tx(label)}
     >
-      <span aria-hidden="true">
-        {finished ? <Icon name="check" size={13} /> : <TaskStatusIcon status={task.status} />}
-      </span>
+      <span aria-hidden="true">{finished ? <Icon name="check" size={13} /> : <TaskStatusIcon task={task} />}</span>
       <span className={styles.runStatusLabel}>
         <T>{label}</T>
       </span>

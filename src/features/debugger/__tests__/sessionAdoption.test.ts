@@ -152,7 +152,9 @@ describe("Python Debug Server", () => {
           .getState()
           .console[1]?.map((l) => l.text)
           .join(""),
-      ).toMatch(/^Waiting for process connection on localhost:5678…\nAdd to the program: import debugpy;/);
+      ).toMatch(
+        /^(Starting debugger for Server…\n)?Waiting for process connection on localhost:5678…\nAdd to the program: import debugpy;/,
+      );
       connect(1);
       expect(await started).toBe(1);
       expect(useDebug.getState().sessions[1]?.status).toBe("running");
@@ -189,7 +191,12 @@ describe("Python Debug Server", () => {
     handleDebugEvent(2, { kind: "started", name: "tests", adapter: "debugpy", parent: null });
     // Announced before its start returns: nothing of the waiting server's.
     expect(useDebug.getState().sessions[2]?.status).toBe("running");
-    expect(useDebug.getState().console[2] ?? []).toEqual([]);
+    expect(
+      useDebug
+        .getState()
+        .console[2]?.map((l) => l.text)
+        .join("") ?? "",
+    ).toMatch(/^(Starting debugger for tests…\n)?$/);
     otherStarted(2);
     expect(await other).toBe(2);
     const { sessions } = useDebug.getState();

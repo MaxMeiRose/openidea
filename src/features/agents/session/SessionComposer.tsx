@@ -567,6 +567,7 @@ export function SessionComposer({
             onOpenChanges={onOpenChanges}
             onOpenMemory={task.status === "archived" ? undefined : openMemory}
             effortAnnouncement={effortAnnouncement}
+            entries={entries}
           />
         </div>
       </EditorShownProvider>
