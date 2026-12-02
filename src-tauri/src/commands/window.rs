@@ -1050,7 +1050,7 @@ mod tests {
     fn custom_update_channels_never_fall_back_to_another_repository() {
         let endpoint = "https://github.com/MaxMeiRose/openidea/releases/download/feature-dev-latest/latest.json";
         for source in [UpdateSource::Github, UpdateSource::Cnb] {
-            assert_eq!(source_endpoints(vec![endpoint.into()], source), [endpoint]);
+            assert_eq!(source_endpoints(vec![endpoint.into()], source, "0.1.55"), [endpoint]);
         }
     }
 
