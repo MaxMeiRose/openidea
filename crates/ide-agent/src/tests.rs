@@ -5069,6 +5069,7 @@ async fn claude_restored_task_recovers_missing_choices_without_prompting() {
             idle: false,
             isolation: Isolation::Local,
             base: None,
+            ..Default::default()
         })
         .await
         .unwrap();
